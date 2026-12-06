@@ -230,8 +230,8 @@ func observeInstalledStart(port int) error {
 }
 
 func upgradeRelease(transport http.RoundTripper, repoBase, requested, arch, binDir, installerPath string, prepare func() error, record func(string, []byte) error, restart func(rollback bool) error) error {
-	if arch != "amd64" && arch != "arm64" {
-		return fmt.Errorf("unsupported architecture: %s", arch)
+	if arch != "amd64" {
+		return fmt.Errorf("unsupported architecture: %s (only amd64 builds are published)", arch)
 	}
 	lock, err := lockInstallDir(binDir)
 	if err != nil {

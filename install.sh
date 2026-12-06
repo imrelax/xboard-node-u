@@ -27,8 +27,8 @@ DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
-RELEASE_REPOSITORY="${XBOARD_NODE_REPOSITORY:-Toto0912/xboard-node-u}"
-STANDALONE_DOC_URL="https://github.com/Toto0912/xboard-node-u/blob/main/docs/STANDALONE.md"
+RELEASE_REPOSITORY="${XBOARD_NODE_REPOSITORY:-imrelax/xboard-node-u}"
+STANDALONE_DOC_URL="https://github.com/imrelax/xboard-node-u/blob/main/docs/STANDALONE.md"
 
 ACTION="${DEFAULT_ACTION}"
 MODE=""
@@ -268,7 +268,7 @@ usage() {
     --yes, -y           Non-interactive confirmation for destructive operations
 
   ENVIRONMENT:
-    XBOARD_NODE_REPOSITORY  Download repository (default: Toto0912/xboard-node-u)
+    XBOARD_NODE_REPOSITORY  Download repository (default: imrelax/xboard-node-u)
 
   EXAMPLES:
     sudo bash install.sh --interactive
@@ -496,9 +496,8 @@ detect_arch() {
     raw=$(uname -m)
     case "$raw" in
         x86_64|amd64) ARCH="amd64" ;;
-        aarch64|arm64) ARCH="arm64" ;;
         *)
-            log_error "Unsupported architecture: $raw"
+            log_error "Unsupported architecture: $raw (only x86_64 / amd64 builds are published)"
             exit 1
             ;;
     esac

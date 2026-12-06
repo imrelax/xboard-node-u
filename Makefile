@@ -11,7 +11,7 @@ prepare:
 	go run ./scripts/prepare-xray
 	go run ./scripts/prepare-transports
 
-.PHONY: build build-prepared clean test docker install build-linux build-linux-arm64 build-all
+.PHONY: build build-prepared clean test docker install build-linux build-all
 
 # Build for current platform
 build: prepare
@@ -19,18 +19,13 @@ build build-prepared:
 	go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node ./cmd/xboard-node
 	go build -ldflags "$(LDFLAGS)" -o xbctl ./cmd/xbctl
 
-# Build for Linux amd64
+# Build for Linux amd64 (only release target)
 build-linux: prepare
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node-linux-amd64 ./cmd/xboard-node
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o xbctl-linux-amd64 ./cmd/xbctl
 
-# Build for Linux arm64
-build-linux-arm64: prepare
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node-linux-arm64 ./cmd/xboard-node
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o xbctl-linux-arm64 ./cmd/xbctl
-
-# Build all platforms
-build-all: build-linux build-linux-arm64
+# Build all release targets (amd64 only)
+build-all: build-linux
 
 # Run tests
 test: prepare

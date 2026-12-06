@@ -27,18 +27,18 @@
 
 ## Linux systemd 安装
 
-适用于使用 systemd 的 Debian、Ubuntu 等 Linux 系统。
+适用于使用 systemd 的 Debian、Ubuntu 等 Linux 系统。**仅提供 Linux x86_64（amd64）版本**，arm64 等其他架构不再打包。
 
 ```bash
-curl -fsSL https://github.com/Toto0912/xboard-node-u/releases/latest/download/install.sh | sudo bash -s -- --interactive
+curl -fsSL https://github.com/imrelax/xboard-node-u/releases/latest/download/install.sh | sudo bash -s -- --interactive
 ```
 
 ## Alpine Linux / OpenRC 安装
 
-适用于使用 OpenRC 的 Alpine Linux，包括无 systemd 的 Alpine LXC。以 root 执行：
+适用于使用 OpenRC 的 Alpine Linux，包括无 systemd 的 Alpine LXC。仅支持 x86_64（amd64）。以 root 执行：
 
 ```sh
-apk add --no-cache curl ca-certificates && curl -fsSL https://github.com/Toto0912/xboard-node-u/releases/latest/download/install-alpine.sh -o /tmp/install-alpine.sh && sh /tmp/install-alpine.sh --interactive
+apk add --no-cache curl ca-certificates && curl -fsSL https://github.com/imrelax/xboard-node-u/releases/latest/download/install-alpine.sh -o /tmp/install-alpine.sh && sh /tmp/install-alpine.sh --interactive
 ```
 
 ## 从源码构建

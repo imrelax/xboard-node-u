@@ -184,7 +184,7 @@ perform_install
         calls = (root / "systemctl.log").read_text().splitlines()
         assert any(c.startswith("disable ") for c in calls), calls
         assert not any(c.startswith(("enable ", "start ", "restart ")) for c in calls), calls
-        assert "https://github.com/Toto0912/xboard-node-u/blob/main/docs/STANDALONE.md" in p.stdout, p.stdout
+        assert "https://github.com/imrelax/xboard-node-u/blob/main/docs/STANDALONE.md" in p.stdout, p.stdout
         assert "xbctl enable && xbctl start" in p.stdout, p.stdout
 
         # Existing config is preserved unless --force-reconfigure is set.
@@ -273,7 +273,7 @@ if [[ -f "$TMP_DIR/install.sh" ]]; then replace_saved_installer "$TMP_DIR/instal
         env.pop("XBOARD_NODE_REPOSITORY", None)
         if repository:
             env["XBOARD_NODE_REPOSITORY"] = repository
-        env["EXPECTED"] = "https://github.com/" + (repository or "Toto0912/xboard-node-u") + "/releases"
+        env["EXPECTED"] = "https://github.com/" + (repository or "imrelax/xboard-node-u") + "/releases"
         p = subprocess.run(["bash", "-c", harness], env=env, capture_output=True)
         success = scenario in ("valid", "explicit", "local", "no-saved-installer", "saved-symlink")
         assert (p.returncode == 0) == success, (scenario, p.stdout, p.stderr)

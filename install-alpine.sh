@@ -1,10 +1,10 @@
 #!/bin/sh
-# Standalone Alpine/OpenRC installer for Toto0912/xboard-node-u.
+# Standalone Alpine/OpenRC installer for imrelax/xboard-node-u.
 # Does not require Bash, systemd, Docker, or xbctl.
 set -eu
 umask 077
 
-REPO=${XBOARD_NODE_REPOSITORY:-Toto0912/xboard-node-u}
+REPO=${XBOARD_NODE_REPOSITORY:-imrelax/xboard-node-u}
 ROOT=/etc/xboard-node
 BIN=/usr/local/bin/xboard-node
 SERVICE=/etc/init.d/xboard-node
@@ -14,7 +14,7 @@ CLI=/usr/local/bin/xbctl
 OLD_MANAGER=/usr/local/sbin/xb-alpine
 VERSION_FILE=$ROOT/alpine-release
 LOCK=/run/xboard-node-alpine-install.lock
-STANDALONE_DOC_URL='https://github.com/Toto0912/xboard-node-u/blob/main/docs/STANDALONE.md'
+STANDALONE_DOC_URL='https://github.com/imrelax/xboard-node-u/blob/main/docs/STANDALONE.md'
 ACTION=install
 VERSION=latest
 MODE=
@@ -177,8 +177,7 @@ download() {
 stage_binary() {
     case "$(uname -m)" in
         x86_64|amd64) ARCH=amd64 ;;
-        aarch64|arm64) ARCH=arm64 ;;
-        *) die '仅支持 amd64 / arm64' ;;
+        *) die "仅支持 x86_64 / amd64（本项目只发布 amd64 版本），当前为 $(uname -m)" ;;
     esac
     ASSET=xboard-node-linux-$ARCH
     CLI_ASSET=xbctl-linux-$ARCH
