@@ -68,7 +68,7 @@ func (u *userStats) aliveIPList() map[string]bool {
 type ConnTracker struct {
 	appLog     *nlog.NodeLog
 	usersMu    sync.RWMutex
-	users      map[int]*userStats // userID → stats
+	users      map[int]*userStats // allocated on first tracked admission
 	managedTag string
 	loginUUID  map[string]string          // protocol-specific authenticated login to canonical UUID
 	uuidMap    map[string]int             // UUID → userID (for lookup in RoutedConnection)
@@ -134,11 +134,6 @@ func (t *ConnTracker) setUserMaps(m map[string]int, names map[string]string, tag
 	t.loginUUID = names
 	t.managedTag = tag
 	t.uuidMap = m
-	for _, uid := range m {
-		if _, ok := t.users[uid]; !ok {
-			t.users[uid] = &userStats{ips: make(map[string]int)}
-		}
-	}
 	t.usersMu.Unlock()
 	for _, c := range revoked {
 		_ = c.Close()
@@ -196,12 +191,28 @@ func (t *ConnTracker) admit(metadata *adapter.InboundContext) (connectionAdmissi
 	if t.loginUUID != nil {
 		a.uuid = t.loginUUID[a.uuid]
 	}
-	a.uid = t.uuidMap[a.uuid]
+	var knownUser bool
+	a.uid, knownUser = t.uuidMap[a.uuid]
 	a.us = t.users[a.uid]
 	managed := metadata.User != "" && t.managedTag != "" && metadata.Inbound == t.managedTag
 	t.usersMu.RUnlock()
-	if managed && a.us == nil {
+	if managed && !knownUser {
 		return a, false
+	}
+	if knownUser && a.us == nil {
+		t.usersMu.Lock()
+		// Recheck membership after taking the write lock. A roster update
+		// may have revoked this user or moved the UUID to another UID.
+		if uid, ok := t.uuidMap[a.uuid]; !ok || uid != a.uid {
+			t.usersMu.Unlock()
+			return a, false
+		}
+		a.us = t.users[a.uid]
+		if a.us == nil {
+			a.us = &userStats{ips: make(map[string]int)}
+			t.users[a.uid] = a.us
+		}
+		t.usersMu.Unlock()
 	}
 	if !t.registerConn(a.us, a.uid, a.uuid, a.sourceIP, managed) {
 		return a, false
@@ -383,8 +394,8 @@ func formatInt36(n int64) string {
 // This is O(users), not O(connections).
 func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
 	t.usersMu.RLock()
-	traffic = make(map[int][2]int64, len(t.users))
-	aliveIPs = make(map[int]map[string]bool, len(t.users))
+	traffic = make(map[int][2]int64)
+	aliveIPs = make(map[int]map[string]bool)
 	for uid, us := range t.users {
 		up := us.upload.Load()
 		down := us.download.Load()

@@ -51,7 +51,7 @@ build-linux-arm64: prepare
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO_BUILD) -ldflags "$(XBCTL_LDFLAGS)" -o xbctl-linux-arm64 ./cmd/xbctl
 
 # Build all platforms
-build-all: build-linux build-linux-arm64
+build-all: build-linux
 
 # Run tests
 test: prepare

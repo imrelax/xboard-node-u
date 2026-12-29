@@ -143,8 +143,9 @@ func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T)
 func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
 	tracker := NewConnTracker(0)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	wrapped := tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
+	defer wrapped.Close()
 	us := tracker.users[1]
-	tracker.registerConn(us, 1, "uuid-1", "1.1.1.1", true)
 	tracker.UpdateGlobalDevices(map[int][]string{1: {"9.9.9.9"}})
 
 	if tracker.checkDeviceGate(us, 1, "2.2.2.2", 2) {
@@ -158,6 +159,23 @@ func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
 	}
 	if tracker.checkDeviceGate(us, 1, "9.9.9.9", 2) {
 		t.Fatal("existing global IP should still be allowed")
+	}
+}
+
+func TestConnTrackerAllocatesStatsOnlyForTrackedUsers(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"active": 1, "idle": 2})
+	if len(tracker.users) != 0 {
+		t.Fatalf("publishing a roster allocated %d statistics entries", len(tracker.users))
+	}
+
+	first := tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("active", "1.1.1.1"), nil, nil)
+	defer first.Close()
+	second := tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("active", "2.2.2.2"), nil, nil)
+	defer second.Close()
+	_, aliveIPs, count := tracker.GetUserTraffic()
+	if len(tracker.users) != 1 || count != 2 || len(aliveIPs[1]) != 2 {
+		t.Fatalf("expected one statistics entry shared by two connections, got %d entries, %d connections, IPs %v", len(tracker.users), count, aliveIPs)
 	}
 }
 
