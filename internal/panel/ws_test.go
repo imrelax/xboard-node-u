@@ -413,3 +413,77 @@ func TestWSIdleTimeoutAndActiveHeartbeat(t *testing.T) {
 		}
 	}
 }
+
+func TestWSUserPayloadCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, event, data string
+		want              bool
+	}{
+		{"null roster", WSEventSyncUsers, `{"users":null,"node_id":7}`, false},
+		{"misnamed roster", WSEventSyncUsers, `{"Users":[],"node_id":7}`, false},
+		{"object roster", WSEventSyncUsers, `{"users":{},"node_id":7}`, false},
+		{"typed roster", WSEventSyncUsers, `{"users":[{"id":42,"uuid":"user","speed_limit":20}],"node_id":7}`, true},
+		{"legacy roster", WSEventSyncUsers, `{"users":[{"id":"42","uuid":"user","speed_limit":"20"}],"node_id":"7"}`, true},
+		{"legacy delta", WSEventSyncUserDelta, `{"action":"add","users":[{"id":"42","uuid":"user","speed_limit":"20"}],"node_id":"7"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var received []WSEvent
+			ws := NewWSClient("ws://127.0.0.1:1", "tok", 1, WSClientConfig{}, func(event WSEvent) {
+				received = append(received, event)
+			}, nil, nil)
+			ws.handleMessage(wsMessage{Event: tc.event, Data: json.RawMessage(tc.data)})
+			if !tc.want {
+				if len(received) != 0 {
+					t.Fatalf("invalid roster emitted %d events", len(received))
+				}
+				return
+			}
+			if len(received) != 1 || received[0].NodeID != 7 {
+				t.Fatalf("expected one event addressed to node 7, got %+v", received)
+			}
+			users := received[0].Users
+			if tc.event == WSEventSyncUserDelta {
+				users = received[0].DeltaUsers
+				if received[0].DeltaAction != "add" {
+					t.Fatalf("unexpected delta action %q", received[0].DeltaAction)
+				}
+			}
+			if len(users) != 1 || users[0] != (User{ID: 42, UUID: "user", SpeedLimit: 20}) {
+				t.Fatalf("unexpected users %+v", users)
+			}
+		})
+	}
+}
+
+func BenchmarkSyncUsers18188(b *testing.B) {
+	users := make([]User, 18188)
+	for i := range users {
+		users[i] = User{ID: i + 1, UUID: "00000000-0000-4000-8000-000000000000", SpeedLimit: 20, DeviceLimit: 3}
+	}
+	data, err := json.Marshal(syncUsersPayload{Users: users, NodeID: 7})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("previous-map-conversion", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var raw map[string]interface{}
+			if err := json.Unmarshal(data, &raw); err != nil {
+				b.Fatal(err)
+			}
+			var payload syncUsersPayload
+			if err := decodeWeakRaw(raw, &payload); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("current", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := decodeSyncUsers(data); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

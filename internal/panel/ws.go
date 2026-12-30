@@ -368,6 +368,39 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 	}
 }
 
+func decodeSyncUsers(data []byte) (syncUsersPayload, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return syncUsersPayload{}, err
+	}
+	users := fields["users"]
+	if len(users) == 0 || users[0] != '[' {
+		return syncUsersPayload{}, fmt.Errorf("users payload must contain a users array")
+	}
+
+	// Read the exact "users" field, as in the legacy decoder. A differently
+	// cased key must not replace it and accidentally clear the roster.
+	var header struct {
+		Timestamp int64 `json:"timestamp"`
+		NodeID    int   `json:"node_id"`
+	}
+	var payload syncUsersPayload
+	if json.Unmarshal(data, &header) == nil && json.Unmarshal(users, &payload.Users) == nil {
+		payload.Timestamp = header.Timestamp
+		payload.NodeID = header.NodeID
+		return payload, nil
+	}
+
+	// Older panels can send numeric fields as strings.
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return syncUsersPayload{}, err
+	}
+	payload = syncUsersPayload{}
+	err := decodeWeakRaw(raw, &payload)
+	return payload, err
+}
+
 func (w *WSClient) handleDataEvent(msg wsMessage) {
 	var event WSEvent
 	event.Type = msg.Event
@@ -421,18 +454,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 
 	case WSEventSyncUsers:
 		nlog.Use(w.appLog).Debug("ws sync users event received")
-		var raw map[string]interface{}
-		if err := json.Unmarshal(msg.Data, &raw); err != nil {
-			nlog.Use(w.appLog).Warn("ws: cannot decode users payload", "error", err)
-			return
-		}
-		rawUsers, hasUsers := raw["users"]
-		if !hasUsers || rawUsers == nil {
-			nlog.Use(w.appLog).Warn("ws: users payload missing users")
-			return
-		}
-		var p syncUsersPayload
-		if err := decodeWeakRaw(raw, &p); err != nil {
+		p, err := decodeSyncUsers(msg.Data)
+		if err != nil {
 			nlog.Use(w.appLog).Warn("ws: cannot decode users payload", "error", err)
 			return
 		}
@@ -445,9 +468,12 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	case WSEventSyncUserDelta:
 		nlog.Use(w.appLog).Debug("ws sync user delta event received")
 		var p syncUserDeltaPayload
-		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Use(w.appLog).Warn("ws: cannot decode user delta payload", "error", err)
-			return
+		if err := json.Unmarshal(msg.Data, &p); err != nil {
+			p = syncUserDeltaPayload{}
+			if err := decodeData(msg.Data, &p); err != nil {
+				nlog.Use(w.appLog).Warn("ws: cannot decode user delta payload", "error", err)
+				return
+			}
 		}
 		if p.Action == "" {
 			nlog.Use(w.appLog).Warn("ws: user delta payload missing action")
