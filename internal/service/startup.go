@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/kernel/xray"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/upgradecheck"
 )
@@ -59,6 +60,9 @@ func (s *Service) publishIdleStatus(state upgradecheck.State) {
 }
 
 func (s *Service) snapshotState() upgradecheck.State {
+	if s.cleanupPending() {
+		return upgradecheck.Failed
+	}
 	if s.configPending {
 		switch s.rejection.message {
 		case nativeRejected:
@@ -141,9 +145,11 @@ func (s *Service) configOutcome(change kernelApplyResult, hash string) {
 	} // the actual startup failure was already reported
 	var msg string
 	switch {
+	case s.cleanupPending():
+		msg = "new configuration not applied, kernel startup cleanup pending"
 	case change.preserved && running:
 		msg = "new configuration not applied, previous configuration still running"
-		if errors.Is(change.err, kernel.ErrInvalidOptions) {
+		if kernel.InvalidConfigCause(change.err) != nil {
 			msg = nativeRejected
 		}
 	case change.rolledBackUsers != nil && running:
@@ -170,6 +176,11 @@ func (s *Service) configOutcome(change kernelApplyResult, hash string) {
 }
 
 func ruleField(err error) []any {
+	// Report the sanitized field diagnostic, never its surrounding error chain.
+	var detail *xray.PreflightConfigError
+	if errors.As(err, &detail) {
+		return []any{"config_field", detail.Source + "." + detail.Field, "merged_field", detail.Position, "reason", detail.Reason}
+	}
 	if field := kernel.RulePosition(err); field != "" {
 		return []any{"merged_field", field}
 	}

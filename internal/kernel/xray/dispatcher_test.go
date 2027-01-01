@@ -5,7 +5,6 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/transport"
 )
 
 func newTestDispatcher() *LimitDispatcher {
@@ -21,25 +20,10 @@ func (nopReader) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, nil }
 func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 	ld := newTestDispatcher()
 
-	users := []model.UserSpec{
-		{ID: 1, UUID: "uuid-1", DeviceLimit: 2, SpeedLimit: 0},
-		{ID: 2, UUID: "uuid-2", DeviceLimit: 0, SpeedLimit: 10},
-	}
-
-	emailToUID := make(map[string]int)
-	deviceLimits := make(map[string]int)
-	speedLimits := make(map[string]int)
-	for _, u := range users {
-		email := userEmail(u.ID)
-		emailToUID[email] = u.ID
-		if u.DeviceLimit > 0 {
-			deviceLimits[email] = u.DeviceLimit
-		}
-		if u.SpeedLimit > 0 {
-			speedLimits[email] = u.SpeedLimit
-		}
-	}
-	ld.UpdateLimits(emailToUID, deviceLimits, speedLimits)
+	ld.installLimits([]model.UserSpec{
+		{ID: 1, UUID: "uuid-1", DeviceLimit: 2},
+		{ID: 2, UUID: "uuid-2"},
+	})
 
 	email1 := userEmail(1)
 
@@ -78,7 +62,7 @@ func TestLimitDispatcher_DelConn(t *testing.T) {
 
 	email := userEmail(1)
 	deviceLimits := map[string]int{email: 2}
-	ld.UpdateLimits(map[string]int{email: 1}, deviceLimits, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, deviceLimits)
 
 	// Add 2 IPs
 	ld.checkDeviceLimit(email, "1.1.1.1", true)
@@ -103,7 +87,7 @@ func TestLimitDispatcher_GetConnectionState(t *testing.T) {
 
 	email1 := userEmail(1)
 	email2 := userEmail(2)
-	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
+	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil)
 
 	ld.checkDeviceLimit(email1, "1.1.1.1", true)
 	ld.checkDeviceLimit(email1, "2.2.2.2", true)
@@ -150,7 +134,7 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 
 	email := userEmail(1)
 	// No device limit set for this user
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
 
 	// Unrestricted users still contribute device state.
 	for i := 0; i < 100; i++ {
@@ -170,11 +154,11 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1})
 
 	origReader := nopReader{}
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
-	link := &transport.Link{Reader: origReader, Writer: origWriter}
+	link := &buf.Link{Reader: origReader, Writer: origWriter}
 
 	ld.trackLink(link, email, "1.1.1.1", true)
 
@@ -189,12 +173,12 @@ func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1})
 	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
 		t.Fatal("first connection should be allowed")
 	}
 
-	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
+	link := &buf.Link{Reader: nopReader{}, Writer: buf.Discard}
 	ld.trackLink(link, email, "1.1.1.1", true)
 
 	if got := ld.connCount.Load(); got != 1 {

@@ -21,23 +21,30 @@ import (
 
 type logError struct {
 	code    int
-	message string
+	message logText
 }
 
-func (e *logError) Error() string { return e.message }
+func (e *logError) Error() string { return e.message[logZH] }
 func logExit(err error) (int, string) {
 	if err == nil {
 		return 0, ""
 	}
 	var e *logError
 	if errors.As(err, &e) {
-		return e.code, e.message
+		return e.code, e.Error()
 	}
 	return 1, err.Error()
 }
 
-const logUnavailable = "日志历史不可用。请检查是否启用历史、版本和本机目录。"
-const logRawHelp = "原始服务日志可手动使用 xbctl service logs，容器可用 docker compose logs。原文可能含敏感信息，不能按节点隔离。"
+// Keep the localized reason even when a gap takes priority over the
+// original exit code. Unknown errors still go through the safe query mapper.
+func queryErrorText(err error) logText {
+	var typed *logError
+	if errors.As(queryError(err), &typed) {
+		return typed.message
+	}
+	return logText{}
+}
 
 func queryError(err error) error {
 	var typed *logError
@@ -46,23 +53,23 @@ func queryError(err error) error {
 	}
 	switch {
 	case errors.Is(err, logstore.ErrPermission), errors.Is(err, os.ErrPermission):
-		return &logError{4, "日志访问被拒绝，请核对账户、路径和权限。"}
+		return &logError{4, msgPermission}
 	case errors.Is(err, logstore.ErrSchema):
-		return &logError{3, "不支持此日志版本，请使用兼容的 xbctl。"}
+		return &logError{3, msgSchema}
 	case errors.Is(err, logstore.ErrUnavailable):
-		return &logError{3, logUnavailable}
+		return &logError{3, msgUnavailable}
 	case errors.Is(err, logstore.ErrTarget):
-		return &logError{2, "未找到对应的实例、节点或完整绑定标识。"}
+		return &logError{2, msgNoTarget}
 	case errors.Is(err, logstore.ErrAmbiguous):
-		return &logError{2, "匹配多个实例，请指定完整实例标识。"}
+		return &logError{2, msgAmbiguous}
 	case errors.Is(err, logstore.ErrSelector):
-		return &logError{2, "日志查询参数无效。请检查范围、来源、等级和行数，参阅 xbctl help。"}
+		return &logError{2, msgInvalid}
 	case errors.Is(err, logstore.ErrGap):
-		return &logError{5, "日志有缺口，部分记录已经被回收。"}
+		return &logError{5, msgGap}
 	case errors.Is(err, context.Canceled):
 		return nil
 	}
-	return &logError{1, "无法完成日志查询。"}
+	return &logError{1, msgQueryFailed}
 }
 
 type logView struct {
@@ -185,14 +192,14 @@ func (cl logClient) view(ctx context.Context, args []string, w, stderr io.Writer
 		return queryError(err)
 	}
 	enc := json.NewEncoder(w)
-	out := logOutput{json: v.json, notice: func(msg string) error {
-		_, err := fmt.Fprintln(stderr, msg)
+	out := logOutput{json: v.json, notice: func(msg logText) error {
+		_, err := fmt.Fprintln(stderr, msg[logZH])
 		return err
 	}, line: func(e logstore.Event) error {
 		if v.json {
 			return enc.Encode(e)
 		}
-		_, err := fmt.Fprintln(w, logLine(e, true))
+		_, err := fmt.Fprintln(w, logLine(e, true, logZH))
 		return err
 	}}
 	return queryError(cl.query(ctx, v, &out))
@@ -200,28 +207,28 @@ func (cl logClient) view(ctx context.Context, args []string, w, stderr io.Writer
 
 type logOutput struct {
 	menu, json                        bool
-	notice                            func(string) error
+	notice                            func(logText) error
 	line                              func(logstore.Event) error
 	partial, reportedGap, reportedBad bool
 	run                               string
 	generations                       map[string]uint64
 }
 
-func (o *logOutput) note(text string) error {
+func (o *logOutput) note(text logText) error {
 	if o.json {
 		return nil
 	}
 	return o.notice(text)
 }
-func logWindow(ctx context.Context, r *logstore.Reader, rep *logstore.Report, label string) string {
+func logWindow(ctx context.Context, r *logstore.Reader, rep *logstore.Report, label logText) logText {
 	r.ResolveEarliest(ctx, rep)
 	if !rep.Earliest.IsZero() {
-		return label + " " + logTime(rep.Earliest)
+		return label.format(logTime(rep.Earliest))
 	}
 	if !rep.NotBefore.IsZero() {
-		return "按保留期限仅查询 " + logTime(rep.NotBefore) + " 及之后的记录，实际起点未确认。"
+		return msgRetention.format(logTime(rep.NotBefore))
 	}
-	return ""
+	return logText{}
 }
 
 func (o *logOutput) report(ctx context.Context, r *logstore.Reader, rep *logstore.Report) error {
@@ -234,22 +241,26 @@ func (o *logOutput) report(ctx context.Context, r *logstore.Reader, rep *logstor
 	o.partial = true
 	o.reportedGap = o.reportedGap || rep.Gap
 	o.reportedBad = o.reportedBad || rep.Bad > 0
-	text := "日志有缺口或无法确认完整性，只显示可验证的记录。"
+	text := msgPartial
 	if rep.Bad != 0 {
-		text += fmt.Sprintf(" 已发现 %d 条损坏记录。", rep.Bad)
+		text = text.plus(logDamaged(rep.Bad))
 	}
-	if window := logWindow(ctx, r, rep, "最早可读"); window != "" {
-		text += " " + window
+	if window := logWindow(ctx, r, rep, msgEarliest); !window.empty() {
+		text = text.plus(logLiteral(" ")).plus(window)
 	}
 	return o.notice(text)
 }
 func (o *logOutput) end(err error) error {
 	if o.partial {
-		code, message := logExit(queryError(err))
+		mapped := queryError(err)
 		// Preserve both the earlier gap notice and the reason tracking ended.
 		// Permission and output failures keep their own exit codes.
-		if code == 0 || code == 3 {
-			return &logError{5, message}
+		if mapped == nil {
+			return &logError{5, logText{}}
+		}
+		var typed *logError
+		if errors.As(mapped, &typed) && typed.code == 3 {
+			return &logError{5, typed.message}
 		}
 	}
 	return err
@@ -264,7 +275,7 @@ func (o *logOutput) send(ctx context.Context, rows []logstore.Event) error {
 		}
 		if !o.json {
 			if o.run != "" && e.RunID != o.run {
-				if err := o.note("── 进程重启 " + e.RunID + " ──"); err != nil {
+				if err := o.note(msgRestart.format(e.RunID)); err != nil {
 					return err
 				}
 				clear(o.generations)
@@ -273,7 +284,7 @@ func (o *logOutput) send(ctx context.Context, rows []logstore.Event) error {
 			if e.BindingID != "" && e.Generation != 0 {
 				last := o.generations[e.BindingID]
 				if last != 0 && e.Generation > last {
-					if err := o.note(fmt.Sprintf("── %s 内核代次 %d → %d · %s ──", e.BindingID, last, e.Generation, logKernel(e.Kernel))); err != nil {
+					if err := o.note(msgGeneration.format(e.BindingID, last, e.Generation, logKernel(e.Kernel))); err != nil {
 						return err
 					}
 				}
@@ -283,7 +294,7 @@ func (o *logOutput) send(ctx context.Context, rows []logstore.Event) error {
 			}
 		}
 		if err := o.line(e); err != nil {
-			return &logError{1, "日志输出失败。"}
+			return &logError{1, msgWriteFailed}
 		}
 	}
 	return nil
@@ -323,12 +334,12 @@ func (v logView) resolve(ctx context.Context, r *logstore.Reader, c logstore.Cat
 	}
 	if errors.Is(err, logstore.ErrAmbiguous) {
 		refs := r.Candidates(c, original, v.Node)
-		msg := "匹配多个实例，请使用完整的 --instance 标识。"
+		msg := msgNeedInstance
 		if len(refs) > 0 {
-			msg += " 可选实例 " + strings.Join(refs[:min(12, len(refs))], " ")
+			msg = msg.plus(msgInstances.format(strings.Join(refs[:min(12, len(refs))], " ")))
 		}
 		if len(refs) > 12 {
-			msg += " … 更多请查看菜单。"
+			msg = msg.plus(msgMore)
 		}
 		return f, &logError{2, msg}
 	}
@@ -388,7 +399,7 @@ func (cl logClient) query(ctx context.Context, v logView, o *logOutput) (result 
 				}
 				for _, entry := range c.Entries {
 					if f.Includes(entry.BindingID) && !current[entry.InstanceRef] {
-						return &logError{2, "绑定已变化，请使用完整的 --binding 标识查看旧历史。"}
+						return &logError{2, msgChanged}
 					}
 				}
 			}
@@ -424,13 +435,13 @@ func (cl logClient) query(ctx context.Context, v logView, o *logOutput) (result 
 		}
 	}
 	if o.menu {
-		if msg := logWindow(ctx, r, &report, "留存窗口起点"); msg != "" {
+		if msg := logWindow(ctx, r, &report, msgStartTime); !msg.empty() {
 			if err = o.note(msg); err != nil {
 				return err
 			}
 		}
 		if len(rows) == 0 {
-			if err = o.note("没有匹配记录。内核阈值以下的消息没有留存，无法补回。"); err != nil {
+			if err = o.note(msgNoMatches); err != nil {
 				return err
 			}
 		}
@@ -442,16 +453,14 @@ func (cl logClient) query(ctx context.Context, v logView, o *logOutput) (result 
 		return o.report(ctx, r, &report)
 	}
 	if o.menu {
-		if err = o.note("正在跟踪 · " + logKeys); err != nil {
+		if err = o.note(msgFollowing); err != nil {
 			return err
 		}
 	}
 	return cl.follow(ctx, r, f, c, cursor, o)
 }
 
-const noLogWriter = "没有可确认的日志写入进程，可去掉 -f 查询留存记录。"
-
-func (cl logClient) historyStopped(c logstore.Catalog, fallback string) error {
+func (cl logClient) historyStopped(c logstore.Catalog, fallback logText) error {
 	var d logDeployment
 	if cl.observe != nil {
 		d = cl.observe()
@@ -461,7 +470,7 @@ func (cl logClient) historyStopped(c logstore.Catalog, fallback string) error {
 
 func (cl logClient) canFollow(r *logstore.Reader, c logstore.Catalog, f logstore.Filter) error {
 	if !r.Writing(c) {
-		return cl.historyStopped(c, noLogWriter)
+		return cl.historyStopped(c, msgNoWriter)
 	}
 	links, err := r.CheckLinks(c)
 	if err != nil {
@@ -484,7 +493,7 @@ func (cl logClient) canFollow(r *logstore.Reader, c logstore.Catalog, f logstore
 			}
 		}
 		if !d.confirms(c) {
-			return &logError{3, d.historyState(c).notice("无法确认当前部署与写入进程的身份，跟踪已停止。")}
+			return &logError{3, d.historyState(c).notice(msgUnverifiedDeployment)}
 		}
 	}
 	return nil
@@ -495,10 +504,10 @@ const logRestartWindow = 10 * time.Second
 const logFollowInterval = 130 * time.Millisecond
 
 func bindingTimeout() error {
-	return &logError{3, "2 秒内未能核验机器实例的子节点绑定，跟踪已停止。请刷新后重新选择。"}
+	return &logError{3, msgBindingTimeout}
 }
 func bindingEnded() error {
-	return &logError{3, "原绑定已结束或发生变化，跟踪已停止。可按旧绑定标识查询历史。"}
+	return &logError{3, msgBindingEnded}
 }
 
 // The mapping and the catalog are two separate atomic replacements.
@@ -585,7 +594,7 @@ func (cl logClient) follow(ctx context.Context, r *logstore.Reader, f logstore.F
 			bindingDeadline = nil
 			if next.Enabled && missing.IsZero() {
 				missing = time.Now()
-				if err = o.note("暂时无法确认历史写入，等待可验证的重启，最多 10 秒。"); err != nil {
+				if err = o.note(msgWaitingRestart); err != nil {
 					return err
 				}
 			}
@@ -606,7 +615,7 @@ func (cl logClient) follow(ctx context.Context, r *logstore.Reader, f logstore.F
 			}
 			if changedRun {
 				if !o.json && o.run == "" {
-					if err = o.note("── 新进程 " + next.RunID + " ──"); err != nil {
+					if err = o.note(msgNewProcess.format(next.RunID)); err != nil {
 						return err
 					}
 				}
@@ -623,7 +632,7 @@ func (cl logClient) follow(ctx context.Context, r *logstore.Reader, f logstore.F
 				}
 				prev, ok := c.Find(e.BindingID)
 				if ok && prev.Generation > 0 && e.Generation > prev.Generation && o.generations[e.BindingID] < e.Generation {
-					if err = o.note(fmt.Sprintf("── 切换至 %s · %s · 代次 %d ──", logKernel(e.Kernel), logEndpoint(e), e.Generation)); err != nil {
+					if err = o.note(msgSwitched.format(logKernel(e.Kernel), logEndpoint(e), e.Generation)); err != nil {
 						return err
 					}
 					o.generations[e.BindingID] = e.Generation
@@ -659,12 +668,12 @@ func (cl logClient) follow(ctx context.Context, r *logstore.Reader, f logstore.F
 			}
 		}
 		if !next.Enabled {
-			return cl.historyStopped(next, noLogWriter)
+			return cl.historyStopped(next, msgNoWriter)
 		}
 		if !missing.IsZero() && time.Since(missing) >= logRestartWindow {
 			// Recheck deployment once at expiry, never on each poll. A new
 			// process with history off will not publish a new catalog.
-			return cl.historyStopped(next, "10 秒内未恢复同一绑定的写入，跟踪结束。")
+			return cl.historyStopped(next, msgRestartTimeout)
 		}
 	}
 }

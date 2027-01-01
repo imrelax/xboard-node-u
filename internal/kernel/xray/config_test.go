@@ -10,7 +10,26 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/panel"
+	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 )
+
+func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	return (configBuilder{}).buildConfig(kcfg, nc, users, tc)
+}
+
+func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	return (configBuilder{}).buildInbound(nc, users, tc)
+}
+
+func echPEMToBase64(data []byte) string { return (configBuilder{}).echPEMToBase64(data) }
+
+func extractECHServerKeys(tlsSettings map[string]interface{}) string {
+	return (configBuilder{}).extractECHServerKeys(tlsSettings)
+}
+
+func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) ([]byte, error) {
+	return marshalBuiltConfig(buildConfig(cfg, nc, users, tls), nc)
+}
 
 var testKernelCfg = config.KernelConfig{
 	Type:     "xray",
@@ -570,5 +589,45 @@ func TestExtractECHServerKeys(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.expect)
 			}
 		})
+	}
+}
+
+func TestSS2022KeyConsistency(t *testing.T) {
+	u := model.UserSpec{ID: 1, UUID: "0123456789abcdef0123456789abcdef"}
+	for _, tc := range []struct {
+		cipher string
+		size   int
+	}{
+		{"2022-blake3-aes-128-gcm", 16},
+		{"2022-blake3-aes-256-gcm", 32},
+		{"2022-blake3-chacha20-poly1305", 32},
+	} {
+		t.Run(tc.cipher, func(t *testing.T) {
+			n := &model.NodeSpec{Protocol: "shadowsocks", Cipher: tc.cipher}
+			want := u.UUID[:tc.size]
+			settings := buildShadowsocks(M{}, n, []model.UserSpec{u})["settings"].(M)
+			client := settings["clients"].([]M)[0]
+			if settings["method"] != tc.cipher || client["password"] != base64.StdEncoding.EncodeToString([]byte(want)) {
+				t.Fatal("cold configuration uses a different key or cipher")
+			}
+			hot, err := toMemoryUser(n.Protocol, n, u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(hot.Account.(*ss2022.MemoryAccount).Key) != want {
+				t.Fatal("hot update uses a different key")
+			}
+			alias := model.UserSpec{ID: 2, UUID: want + "other"}
+			if err := new(Xray).ValidateRoster(n, []model.UserSpec{u, alias}); err == nil {
+				t.Fatal("roster accepted two users with the same effective key")
+			}
+		})
+	}
+}
+
+func TestSS2022RejectUnknownCipher(t *testing.T) {
+	n := &model.NodeSpec{Protocol: "shadowsocks", Cipher: "2022-blake3-unknown"}
+	if _, err := toMemoryUser(n.Protocol, n, testUsers[0]); err == nil {
+		t.Fatal("unknown cipher produced a memory account")
 	}
 }

@@ -14,61 +14,53 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	hysteriaAccount "github.com/xtls/xray-core/proxy/hysteria/account"
+	mux "github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/transport/internet/stat"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
-var origDispatcherFactory common.ConfigCreator
-
-// globalLimitDispatcher is set when the factory creates a LimitDispatcher.
-// The Xray kernel reads it to configure limits and get connections.
-var globalLimitDispatcher atomic.Pointer[LimitDispatcher]
-
-func init() {
-	var err error
-	origDispatcherFactory, err = common.ReplaceConfigCreator((*xrayDispatcher.Config)(nil), limitDispatcherFactory)
-	common.Must(err)
+// inboundBinding is captured by one constructor. It never replaces a core
+// feature. A second claim on the same managed tag is always rejected.
+type inboundBinding struct {
+	tag       string
+	installed atomic.Pointer[LimitDispatcher]
 }
 
-func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{}, error) {
-	orig, err := origDispatcherFactory(ctx, config)
-	if err != nil {
-		return nil, err
+func (b *inboundBinding) bind(tag string, raw routing.Dispatcher) (routing.Dispatcher, error) {
+	if tag != b.tag {
+		return raw, nil
 	}
-	inner, ok := orig.(routing.Dispatcher)
-	if !ok {
-		return orig, nil
+	original, ok := raw.(*xrayDispatcher.DefaultDispatcher)
+	if !ok || original == nil {
+		return nil, errors.New("xray: missing native dispatcher")
 	}
-	ld := &LimitDispatcher{
-		inner:     orig,
-		innerDisp: inner,
-		activeIPs: make(map[string]map[string]int),
+	ld := &LimitDispatcher{innerDisp: original, managedTag: tag, activeIPs: make(map[string]map[string]int)}
+	if !b.installed.CompareAndSwap(nil, ld) {
+		return nil, errors.New("xray: duplicate managed inbound")
 	}
-	globalLimitDispatcher.Store(ld)
-	nlog.FromContext(ctx).Debug("xray: limit dispatcher installed")
+	original.RequireFlow(tag)
 	return ld, nil
 }
 
 // LimitDispatcher wraps xray's DefaultDispatcher to enforce per-user
 // admission checks before a request is dispatched into xray-core.
 //
-// It preserves the transport reader and tracks closure via the writer. Xray's
-// mux/XUDP close path requires the original concrete *pipe.Reader to remain
-// intact, so the dispatcher is limited to gate-keeping and safe connection
-// lifecycle bookkeeping.
+// Each logical flow has a separate admission. Carrier retirement and quota
+// ownership belong to the same instance, never to a process-wide factory.
 type LimitDispatcher struct {
+	drain     *kernel.SessionDrain
 	appLog    *nlog.NodeLog
-	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
-	innerDisp routing.Dispatcher // same object, typed as Dispatcher
+	bandwidth bandwidthTable
+	innerDisp routing.Dispatcher
 
 	// Track all active TCP addresses, independently of the current limit.
 	// Needs deterministic IP ordering for kick decisions.
@@ -82,6 +74,7 @@ type LimitDispatcher struct {
 	// Lifetime of one uninterrupted admission for an account. An old
 	// loopback operation cannot follow a later re-grant of the same UUID.
 	grants     map[string]*accountGrant
+	pending    atomic.Bool // true before publication and on retirement
 	closed     bool
 	generation uint64
 
@@ -109,43 +102,144 @@ func (d *LimitDispatcher) meteredContext(ctx context.Context, dest net.Destinati
 	return session.ContextWithInbound(ctx, &downstream)
 }
 
-func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
+	if d.pending.Load() {
+		return nil, errors.New("xray: inbound not accepting sessions")
+	}
+	if d.legacyCarrier(ctx, dest) {
+		options := pipe.OptionsFromContext(ctx)
+		ur, uw := pipe.New(options...)
+		dr, dw := pipe.New(options...)
+		_, err := mux.NewInboundWorker(ctx, d, &buf.Link{Reader: ur, Writer: dw})
+		if err != nil {
+			common.Interrupt(ur)
+			common.Interrupt(dr)
+			return nil, err
+		}
+		return &buf.Link{Reader: dr, Writer: uw}, nil
+	}
 	ctx, email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
 	}
 
-	ctx = d.meteredContext(ctx, dest)
-	link, err := d.innerDisp.Dispatch(ctx, dest)
+	ctx, a, err := d.beginFlow(ctx, email, sourceIP, isTCP)
 	if err != nil {
-		if email != "" && isTCP {
+		return nil, err
+	}
+	link, err := d.innerDisp.Dispatch(d.meteredContext(ctx, dest), dest)
+	if err != nil {
+		if a != nil {
+			a.end()
+		} else if email != "" && isTCP {
 			d.delConn(email, sourceIP)
 		}
 		return nil, err
 	}
-
-	if email != "" {
+	if email != "" && a == nil {
 		d.trackLink(link, email, sourceIP, isTCP)
 	}
 	return link, nil
 }
 
-func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
+	if d.pending.Load() {
+		return errors.New("xray: inbound not accepting sessions")
+	}
+	if d.legacyCarrier(ctx, dest) {
+		worker, err := mux.NewInboundWorker(ctx, d, link)
+		if err != nil {
+			return err
+		}
+		<-worker.WaitClosed()
+		return worker.Err()
+	}
 	ctx, email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
 	}
-
-	ctx = d.meteredContext(ctx, dest)
-	if email == "" {
-		return d.innerDisp.DispatchLink(ctx, dest, link)
-	}
-	writer := d.trackLink(link, email, sourceIP, isTCP)
-	if err := d.innerDisp.DispatchLink(ctx, dest, link); err != nil {
-		writer.release()
+	ctx, a, err := d.beginFlow(ctx, email, sourceIP, isTCP)
+	if err != nil {
 		return err
 	}
-	return nil
+	var fallback *closeTrackingWriter
+	if email != "" && a == nil {
+		fallback = d.trackLink(link, email, sourceIP, isTCP)
+	}
+	err = d.innerDisp.DispatchLink(d.meteredContext(ctx, dest), dest, link)
+	if err != nil {
+		if a != nil {
+			a.end()
+		} else if fallback != nil {
+			fallback.release()
+		}
+	}
+	return err
+}
+
+// One logical route may outlive its physical carrier (parked XUDP) or the
+// call to Dispatch. Join the same drain as the worker before publishing it.
+// The routed response writer releases the admission after its last write.
+func (d *LimitDispatcher) beginFlow(ctx context.Context, email, ip string, tcp bool) (context.Context, *admission, error) {
+	a, _ := ctx.Value(admissionKey{}).(*admission)
+	if a == nil {
+		return ctx, nil, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.grant.lifetime, cancel)
+	var done func()
+	if d.drain != nil {
+		var ok bool
+		done, ok = d.drain.Begin(cancel)
+		if !ok {
+			stop()
+			cancel()
+			if tcp && email != "" {
+				d.delConn(email, ip)
+			}
+			return nil, nil, errors.New("xray: instance draining")
+		}
+	}
+	var release func()
+	if email != "" {
+		release = d.recordConn(email, ip, tcp)
+	}
+	a.cancel = cancel
+	a.end = sync.OnceFunc(func() {
+		stop()
+		cancel()
+		if release != nil {
+			release()
+		}
+		if done != nil {
+			done()
+		}
+	})
+	if ctx.Err() != nil || a.grant.lifetime.Err() != nil || d.pending.Load() {
+		a.end()
+		return nil, nil, errors.New("managed user is not active")
+	}
+	return mux.WithResponseDrain(ctx), a, nil
+}
+
+// Pre-26.12 clients could send a generic mux carrier over protocols
+// without a native Mux command. Recognize only the original wire endpoint,
+// before ordinary admission/statistics. Native VMess and VLESS are separate.
+func (d *LimitDispatcher) legacyCarrier(ctx context.Context, dest net.Destination) bool {
+	if dest.Network != net.Network_TCP || dest.Port != 9527 || dest.Address != net.DomainAddress("v1.mux.cool") {
+		return false
+	}
+	in := session.InboundFromContext(ctx)
+	if in == nil || in.Tag != d.managedTag || in.User == nil || in.User.Email == "" || d.accounts == nil {
+		return false
+	}
+	switch in.Name {
+	case "shadowsocks", "shadowsocks-2022-multi":
+		return d.managedTag == "shadowsocks-in"
+	case "trojan", "hysteria":
+		return d.managedTag == in.Name+"-in"
+	}
+	return false
 }
 
 type accountGrant struct {
@@ -160,6 +254,9 @@ type admissionKey struct{}
 type admission struct {
 	grant *accountGrant
 	user  *protocol.MemoryUser
+	// These belong to the logical stream, not a physical multiplex carrier.
+	cancel context.CancelFunc
+	end    func()
 }
 
 func (d *LimitDispatcher) policy() *kernel.UserPolicy {
@@ -206,26 +303,17 @@ func (d *LimitDispatcher) admitManaged(ctx context.Context, in *session.Inbound)
 // DispatchLoopback is only called by the native loopback outbound. The
 // dispatcher that actually wrapped the link also checks its identity, both
 // before sniffing and immediately before handing it to the selected outbound.
-func (d *LimitDispatcher) DispatchLoopback(ctx context.Context, dest net.Destination, link *transport.Link, previousTag string) error {
+func (d *LimitDispatcher) DispatchLoopback(ctx context.Context, dest net.Destination, link *buf.Link, _ string) error {
 	a, _ := ctx.Value(admissionKey{}).(*admission)
-	if a == nil {
-		in := session.InboundFromContext(ctx)
-		if previousTag != "" && previousTag == d.managedTag && in != nil && in.User != nil && in.User.Email != "" {
-			return errors.New("loopback: missing managed admission")
-		}
-		return d.DispatchLink(ctx, dest, link)
+	if a == nil || a.grant == nil || a.user == nil {
+		return errors.New("loopback: missing managed admission")
 	}
 	inner, ok := d.innerDisp.(*xrayDispatcher.DefaultDispatcher)
 	if !ok || a.grant.owner != d {
 		return errors.New("loopback: dispatcher mismatch")
 	}
-	// The caller of Dispatch can outlive the instance. In particular, a Mux
-	// worker waiting on an idle pipe must also wake on retirement or Stop.
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(a.grant.lifetime, cancel)
-	defer func() { stop(); cancel() }()
 	return inner.DispatchLoopback(ctx, dest, link, func(tag string, user *protocol.MemoryUser) bool {
-		if tag != d.managedTag || user != a.user || user.Email != a.grant.email {
+		if a.grant.lifetime.Err() != nil || tag != d.managedTag || user != a.user || user.Email != a.grant.email {
 			return false
 		}
 		if _, allowed := policyLimitFor(d.policy(), user.Email); !allowed {
@@ -241,7 +329,7 @@ func (d *LimitDispatcher) DispatchLoopback(ctx context.Context, dest net.Destina
 // its context was inherited from an existing Mux carrier.
 func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (context.Context, string, string, bool, error) {
 	if ctx.Value(admissionKey{}) != nil {
-		ctx = context.WithValue(ctx, admissionKey{}, (*admission)(nil))
+		ctx = xrayDispatcher.WithFlow(context.WithValue(ctx, admissionKey{}, (*admission)(nil)), nil)
 	}
 	si := session.InboundFromContext(ctx)
 	if si == nil || si.User == nil || si.User.Email == "" {
@@ -260,7 +348,7 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 		if a == nil {
 			return ctx, "", "", false, errors.New("managed user is not active")
 		}
-		ctx = context.WithValue(ctx, admissionKey{}, a)
+		ctx = xrayDispatcher.WithFlow(context.WithValue(ctx, admissionKey{}, a), d)
 	}
 	var sourceIP string
 	var isTCP bool
@@ -290,7 +378,12 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 // trackLink records connection lifecycle without mutating xray-core owned
 // transport primitives. This keeps mux/XUDP compatible while still allowing
 // the dispatcher to release device-limit state when the link closes.
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) *closeTrackingWriter {
+func (d *LimitDispatcher) trackLink(link *buf.Link, email, sourceIP string, isTCP bool) *closeTrackingWriter {
+	writer := &closeTrackingWriter{Writer: link.Writer, onClose: d.recordConn(email, sourceIP, isTCP)}
+	link.Writer = writer
+	return writer
+}
+func (d *LimitDispatcher) recordConn(email, sourceIP string, isTCP bool) func() {
 	d.mu.RLock()
 	generation := d.generation
 	if d.closed {
@@ -300,14 +393,12 @@ func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string
 		if isTCP {
 			d.delConn(email, sourceIP)
 		}
-		writer := &closeTrackingWriter{Writer: link.Writer, onClose: func() {}}
-		link.Writer = writer
-		return writer
+		return func() {}
 	}
 	d.connCount.Add(1)
 	d.mu.RUnlock()
 
-	onClose := func() {
+	return func() {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		// A late close from a retired pipe must not subtract from the new
@@ -321,38 +412,25 @@ func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string
 		d.connCount.Add(-1)
 	}
 
-	writer := &closeTrackingWriter{
-		Writer:  link.Writer,
-		onClose: onClose,
-	}
-	link.Writer = writer
-	return writer
 }
 
-// ─── features.Feature (delegated) ───────────────────────────────────────────
-
-func (d *LimitDispatcher) Type() interface{} { return routing.DispatcherType() }
-
-func (d *LimitDispatcher) Start() error {
-	if s, ok := d.inner.(interface{ Start() error }); ok {
-		return s.Start()
-	}
-	return nil
-}
-
+// Close prevents further registration and cancels in-flight authorizations.
+// The raw dispatcher is always started and closed by its core instance.
 func (d *LimitDispatcher) Close() error {
+	d.pending.Store(true)
 	d.mu.Lock()
 	d.closed = true
 	grants := d.grants
 	d.grants = nil
+	owners := d.muxOwners
+	d.muxOwners = nil
 	d.mu.Unlock()
 	for _, g := range grants {
 		g.revoke()
 	}
-	if c, ok := d.inner.(interface{ Close() error }); ok {
-		return c.Close()
-	}
-	return nil
+	// Parked routes have no physical session left to wake up.
+	return retireOwners(owners)
+
 }
 
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
@@ -360,6 +438,9 @@ func (d *LimitDispatcher) Close() error {
 // RegisterShadowsocksUDP receives the authenticated per-peer association, not
 // the shared UDP listener or the shorter-lived outbound dispatcher link.
 func (d *LimitDispatcher) RegisterShadowsocksUDP(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
+	if d.pending.Load() {
+		return false
+	}
 	si := session.InboundFromContext(ctx)
 	if si == nil || si.Tag != d.managedTag || d.managedTag == "" {
 		return true
@@ -370,9 +451,18 @@ func (d *LimitDispatcher) RegisterShadowsocksUDP(ctx context.Context, user *prot
 type sessionGroup struct{ conns map[net.Conn]struct{} }
 
 func (d *LimitDispatcher) MuxRegistry(ctx context.Context) (*mux.XUDPRegistry, bool) {
+	if d.pending.Load() {
+		return nil, false
+	}
 	si := session.InboundFromContext(ctx)
-	if si == nil || d.managedTag == "" || si.Tag != d.managedTag || d.accounts == nil {
+	if d.managedTag == "" || d.accounts == nil {
 		return nil, true
+	}
+	if si == nil || si.Tag != d.managedTag || si.User == nil || si.User.Email == "" || ctx.Err() != nil {
+		return nil, false
+	}
+	if _, allowed := policyLimitFor(d.policy(), si.User.Email); !allowed {
+		return nil, false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -403,15 +493,24 @@ func (d *LimitDispatcher) activeAccountLocked(user *protocol.MemoryUser) bool {
 	}
 	if d.accounts != nil {
 		installed := d.accounts[email]
-		if installed == nil || user.Account == nil || !installed.Equals(user.Account) {
+		if installed == nil || user.Account == nil || !sameGrant(installed, user.Account) {
 			return false
 		}
 	}
 	return true
 }
 
+func sameGrant(installed, authenticated protocol.Account) bool {
+	if installed == authenticated {
+		return true
+	}
+	a, ok := installed.(*hysteriaAccount.MemoryAccount)
+	b, ok2 := authenticated.(*hysteriaAccount.MemoryAccount)
+	return ok && ok2 && a.Ctx != nil && a.Ctx == b.Ctx && a.Equals(b)
+}
+
 func (d *LimitDispatcher) registerLocked(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
-	if d.closed || !d.activeAccountLocked(user) {
+	if d.closed || ctx.Err() != nil || !d.activeAccountLocked(user) {
 		return false
 	}
 	email := user.Email
@@ -548,7 +647,7 @@ func (d *LimitDispatcher) publishAccounts(users []*protocol.MemoryUser) {
 	}
 }
 
-func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
+func (d *LimitDispatcher) UpdateLimits(emailToUID, deviceLimits map[string]int) {
 	d.mu.Lock()
 	d.emailToUID = emailToUID
 	d.deviceLimits = deviceLimits
@@ -591,13 +690,23 @@ func (d *LimitDispatcher) ResetConns() {
 	for _, g := range grants {
 		g.revoke()
 	}
+	if err := retireOwners(owners); err != nil {
+		nlog.Use(d.appLog).Warn("mux retirement on shutdown", "error", err)
+	}
+}
+func retireOwners(owners map[string]*mux.XUDPRegistry) error {
+	if len(owners) == 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	var failures []error
 	for _, owner := range owners {
 		if err := owner.Retire(ctx); err != nil {
-			nlog.Use(d.appLog).Warn("mux retirement on shutdown", "error", err)
+			failures = append(failures, err)
 		}
 	}
+	return errors.Join(failures...)
 }
 
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.

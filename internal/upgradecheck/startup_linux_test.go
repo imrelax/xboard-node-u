@@ -313,3 +313,33 @@ func TestUnsafeStore(t *testing.T) {
 		})
 	}
 }
+
+func TestPreflightStatesClientMuxBoundary(t *testing.T) {
+	x := config.LocalFileSettings{Instance: "fixed", Kernel: config.KernelConfig{Type: "xray"}}
+	unknown := config.LocalFileSettings{Instance: "machine", SyntaxOnly: true}
+	sb := config.LocalFileSettings{Instance: "fixed", Kernel: config.KernelConfig{Type: "singbox"}}
+	for _, tt := range []struct {
+		input             []config.LocalFileSettings
+		notices, deferred int
+	}{
+		{[]config.LocalFileSettings{sb}, 0, 0},
+		{[]config.LocalFileSettings{x, x}, 1, 0},
+		{[]config.LocalFileSettings{unknown}, 1, 1},
+		{[]config.LocalFileSettings{sb, unknown, x}, 1, 1},
+	} {
+		var out strings.Builder
+		LabelInputs(&out, fixtures()[:1], tt.input)
+		if strings.Count(out.String(), "whether a client enables Mux") != tt.notices ||
+			strings.Count(out.String(), "local syntax only") != tt.deferred ||
+			strings.Contains(out.String(), "must-not-be-published") {
+			t.Fatal(out.String())
+		}
+	}
+	for _, root := range []*config.Config{fixtures()[1], {Kernel: x.Kernel}} {
+		var out strings.Builder
+		LabelInputs(&out, []*config.Config{root}, nil)
+		if strings.Count(out.String(), "whether a client enables Mux") != 1 {
+			t.Fatal(out.String())
+		}
+	}
+}

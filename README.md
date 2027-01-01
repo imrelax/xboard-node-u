@@ -2,10 +2,10 @@
 
 基于 [Xboard-Node](https://github.com/cedar2025/Xboard-Node) 的双内核节点后端，支持 Xboard 面板的机器模式、单节点模式，以及无面板独立运行。
 
-| 内核 | xboard-node-u v2.5.3 内置版本 |
+| 内核 | v2.5.5 内置版本 |
 | --- | --- |
 | sing-box | 1.14.11（含 Xboard 兼容补丁） |
-| Xray-core | 26.11.9（含 Xboard 兼容补丁） |
+| Xray-core | 26.12.31（含 Xboard 兼容补丁） |
 
 两套内核已嵌入程序，无需另装。运行 `xboard-node -v` 可查看节点程序和内核版本。节点与 Xboard-u 面板协商使用批次流量上报，接入未提供该功能的面板时仍可使用旧协议。
 
@@ -21,12 +21,13 @@
 [v2.4 起的二次开发功能说明](docs/v2.4%20-%20lastest%20二次开发功能说明.md)\
 [v1.0 - v2.3 二次开发功能说明](docs/v1.0%20-%20v2.3%20二次开发功能说明.md)
 
+- [v2.5.5](docs/releases/v2.5.5.md) 升级至 [Xray-core 26.12.31](docs/UPGRADE-XRAY-26.12.md)，修复 XUDP 上行漏计，新增[日志菜单中英文切换](docs/LOGGING.md#切换菜单语言)，搭配 Xboard-u v2.5.5 支持[迁移前即时上报](docs/v2.4%20-%20lastest%20二次开发功能说明.md#迁移前即时上报)和[请求头认证](docs/LOGGING.md#节点认证与代理日志)。
 - [v2.5.3](docs/releases/v2.5.3.md) 修复 Xray VLESS TCP + Vision 下行漏计和限速失效、原生 `loopback` 出站重复计量的问题，提升构建可复现性。
 - [v2.5.2](docs/releases/v2.5.2.md) **[⚠️ 升级前必读](docs/UPGRADE-v2.5.2.md)**　升级至 sing-box 1.14.11，新增[节点版本上报](docs/v2.4%20-%20lastest%20二次开发功能说明.md#节点版本上报)（需搭配 Xboard-u v2.5.2），支持[按节点查看应用和双内核日志](docs/v2.4%20-%20lastest%20二次开发功能说明.md#按节点查看日志)。
 - [v2.5.0](docs/releases/v2.5.0.md) 升级至 sing-box 1.14.9，改进本地规则集监听、设备限制统计和多实例绑定，补充独立运行示例。
 - v2.4.2 新增带回执的流量批次上报、机器子节点切换 XHTTP 时自动改用 Xray，并加固授权热更新、升级校验、证书续签与 VLESS TCP 限速。
 - v2.3.0 新增 [HY2 端口跳跃与自动转发](docs/HY2-PORT-HOPPING.md)，两种内核、三种运行模式共用范围管理及规则清理。
-- v2.2.1 同步 Xray-core 官方最新正式版 **26.11.9**。
+- v2.2.1 升级至 Xray-core **26.11.9**。
 - v1.1.0 新增 Xray Fallback 回落功能。
 - v1.0.2 同步 **Xray-core v26.10.31 紧急安全更新**。
 - v1.0.1 新增 Alpine Linux / OpenRC 独立安装器；无 systemd 的 LXC 可直接安装。两种系统统一使用 `xbctl` 管理。
@@ -101,6 +102,8 @@ Make 和 Docker 固定使用 `GOWORK=off GOFLAGS=-mod=readonly`，忽略外层�
 
 如需比对同版二进制的 SHA-256，构建目录可以不同。请使用相同的 Go 补丁版本、目标平台和构建标签，固定 `CGO_ENABLED=0`、`VERSION`、`COMMIT`（完整提交 ID）、`BUILD_TIME`（UTC）及 `REPOSITORY`（仓库所有者/仓库名）。发布流水线取提交时间作为 `BUILD_TIME`，本地未指定时仍使用当前时间。
 
+运行 `make test` 可执行与 GitHub Actions 相同的竞态测试，单独检查 Xray 补丁可运行 `make test-xray-patches`。增删或重命名补丁测试时，请同步核对 `scripts/test-xray-patches` 中的清单。Xray 必测项漏跑、跳过或失败时，CI 会在构建前停止。
+
 维护者更新依赖时，同步修改 `go.mod` 和 `scripts/internal/sources/verify.go`，在全新 Linux 检出中依次运行三个准备脚本，再执行 `go run ./scripts/verify-prepared -print-lock > /tmp/prepared.json`。该命令从固定 Git 提交重新检出并应用补丁。审查差异后更新 `scripts/internal/sources/prepared.json` 并运行 `make verify-prepared`。
 
 ## 配置示例
@@ -115,7 +118,7 @@ Make 和 Docker 固定使用 `GOWORK=off GOFLAGS=-mod=readonly`，忽略外层�
 
 ## 常用管理命令
 
-使用自定义 sing-box 路由或 DNS 的部署，升级前请核对[规则迁移示例](docs/CUSTOM-CONFIG.md#升级到-sing-box-11411)。默认规则无需修改。安装器预检、逐节点核验和失败回退见[升级指南](docs/UPGRADE-v2.5.2.md)。
+使用自定义配置时，请按实际内核核对 [Xray 路由与出站](docs/UPGRADE-XRAY-26.12.md)或 [sing-box 路由与 DNS](docs/CUSTOM-CONFIG.md#升级到-sing-box-11411)。安装器预检、逐节点核验和回退见[升级指南](docs/UPGRADE-v2.5.2.md)。
 
 以下命令以 root 执行，普通用户按需添加 `sudo`。
 
@@ -128,7 +131,7 @@ xbctl list       # 查看实例列表
 xbctl start      # 启动服务
 xbctl stop       # 停止服务
 xbctl restart    # 重启服务
-xbctl log        # 在交互终端按节点查看日志
+xbctl log        # 按节点查看日志，按 L 切换中英文菜单
 xbctl upgrade    # 适用于 v2.5.2 及以上版本，升级到最新正式版
 ```
 

@@ -44,7 +44,7 @@ func TestGETTransportErrorsOmitCredentialsAndKeepCause(t *testing.T) {
 				token := fmt.Sprintf("fixture+token/%d", machineID)
 				c := NewClient(config.PanelConfig{URL: "http://panel.invalid", Token: token, NodeID: 9, MachineID: machineID})
 				c.httpClient.Transport = failingPanelTransport(func(r *http.Request) error {
-					if r.URL.Query().Get("token") != token || r.URL.Query().Get("node_id") != "9" {
+					if r.URL.Query().Has("token") || r.Header.Get("Authorization") != nodeAuthorization(token) || r.URL.Query().Get("node_id") != "9" {
 						t.Fatal("expected normal GET authentication")
 					}
 					return context.DeadlineExceeded

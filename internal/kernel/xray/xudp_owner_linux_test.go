@@ -16,9 +16,9 @@ import (
 	metadata "github.com/sagernet/sing/common/metadata"
 	network "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
-	"github.com/xtls/xray-core/common/mux"
 	xcore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	mux "github.com/xtls/xray-core/proxy/vless/multiplex"
 )
 
 type m7Echo struct {
@@ -52,19 +52,19 @@ func m7NewEcho(t *testing.T) *m7Echo {
 	return e
 }
 
-func m7Pool(reg *mux.XUDPRegistry) map[*mux.XUDP]bool {
+func m7Pool(reg *mux.XUDPRegistry) map[*mux.Association]bool {
 	reg.Lock()
 	defer reg.Unlock()
-	result := make(map[*mux.XUDP]bool)
+	result := make(map[*mux.Association]bool)
 	for _, association := range reg.Map {
 		result[association] = true
 	}
 	return result
 }
 
-func m7NewAssociation(t *testing.T, reg *mux.XUDPRegistry) *mux.XUDP {
+func m7NewAssociation(t *testing.T, reg *mux.XUDPRegistry) *mux.Association {
 	t.Helper()
-	var added []*mux.XUDP
+	var added []*mux.Association
 	for association := range m7Pool(reg) {
 		added = append(added, association)
 	}
@@ -91,7 +91,7 @@ func m7StartLocalClient(t *testing.T, serverPort, echoPort int, user model.UserS
 	definition := M{
 		"log":       M{"loglevel": "error"},
 		"inbounds":  []M{{"listen": "127.0.0.1", "port": localPort, "protocol": "socks", "settings": M{"auth": "noauth", "udp": true}}},
-		"outbounds": []M{{"protocol": "vless", "settings": M{"vnext": []M{{"address": "127.0.0.1", "port": serverPort, "users": []M{{"id": user.UUID, "encryption": "none"}}}}}, "mux": M{"enabled": true, "concurrency": 4, "xudpConcurrency": 2}}},
+		"outbounds": []M{{"protocol": "vless", "settings": M{"address": "127.0.0.1", "port": serverPort, "id": user.UUID, "encryption": "none", "multiplex": M{"maxInnerConns": 4, "xudpMaxInnerConns": 2}}}},
 	}
 	raw, err := json.Marshal(definition)
 	if err != nil {
@@ -206,10 +206,7 @@ func TestM7AdministrativeSocketOwnership(t *testing.T) {
 					t.Fatalf("unexpected baseline registered carriers: %d/%d", aBefore, bBefore)
 				}
 				if parked {
-					regA.Lock()
-					previous := assocA.Mux
-					regA.Unlock()
-					if err := previous.Close(false); err != nil {
+					if err := assocA.Detach(); err != nil {
 						t.Fatal(err)
 					}
 					if mode != "recover" {
@@ -217,9 +214,7 @@ func TestM7AdministrativeSocketOwnership(t *testing.T) {
 					}
 					until := time.Now().Add(3 * time.Second)
 					for {
-						regA.Lock()
-						waiting := assocA.Status == mux.Expiring
-						regA.Unlock()
+						waiting := assocA.Parked()
 						if waiting {
 							break
 						}

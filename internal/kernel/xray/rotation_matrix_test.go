@@ -47,7 +47,7 @@ func TestAuditCloseNotificationOnRoutineRotation(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer x.Stop()
-			a, e := toMemoryUser(nc.Protocol, nc, base)
+			a, e := testNativeGrant(x, base.ID)
 			if e != nil {
 				t.Fatal(e)
 			}

@@ -15,5 +15,5 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println("xray-core v26.11.9 + Xboard compatibility patch ready")
+	fmt.Println("xray-core v26.12.31 + Xboard compatibility patch ready")
 }

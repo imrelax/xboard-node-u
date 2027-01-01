@@ -77,7 +77,7 @@ func switchTestStream(t *testing.T, port int, transport, echoAddr string) net.Co
 	if transport == "xhttp" {
 		stream = `{"network":"xhttp","xhttpSettings":{"path":"/switch","mode":"packet-up"}}`
 	}
-	raw := fmt.Sprintf(`{"log":{"loglevel":"error"},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"auth":"noauth"}}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none"}]}]},"streamSettings":%s}]}`, l.Addr().(*net.TCPAddr).Port, port, switchTestUUID, stream)
+	raw := fmt.Sprintf(`{"log":{"loglevel":"error"},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"auth":"noauth"}}],"outbounds":[{"protocol":"vless","settings":{"address":"127.0.0.1","port":%d,"id":%q,"encryption":"none"},"streamSettings":%s}]}`, l.Addr().(*net.TCPAddr).Port, port, switchTestUUID, stream)
 	l.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)

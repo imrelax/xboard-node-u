@@ -2,23 +2,18 @@ package xray
 
 import (
 	"context"
+	"testing"
+
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
-	xrayCore "github.com/xtls/xray-core/core"
-	bandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"golang.org/x/time/rate"
-	"testing"
 )
 
 func TestXrayBandwidthUpdateRetainsUnchangedMappings(t *testing.T) {
 	x := New(config.KernelConfig{})
-	bm := bandwidth.New()
-	inst := new(xrayCore.Instance)
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatal(err)
-	}
-	x.instance = inst
+	x.limitDispatcher = newTestDispatcher()
+	bm := &x.limitDispatcher.bandwidth
 	users := []model.UserSpec{{ID: 1, UUID: "first", SpeedLimit: 1}, {ID: 2, UUID: "second", SpeedLimit: 2}}
 	x.updateBandwidthLimits(users)
 	want := bm.GetUserLimiter(userEmail(2))

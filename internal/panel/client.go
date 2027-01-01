@@ -44,6 +44,7 @@ type Client struct {
 	machineID       int
 	httpClient      *http.Client
 	batchCapability *atomic.Int32 // shared with all child clients of a machine
+	headerAuth      *atomic.Int32
 
 	etagMu     sync.Mutex
 	configETag string
@@ -60,12 +61,14 @@ func NewClient(cfg config.PanelConfig) *Client {
 	return &Client{
 		baseURL:         strings.TrimRight(cfg.URL, "/"),
 		batchCapability: new(atomic.Int32),
+		headerAuth:      new(atomic.Int32),
 		token:           cfg.Token,
 		nodeID:          cfg.NodeID,
 		nodeType:        cfg.NodeType,
 		machineID:       cfg.MachineID,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:       30 * time.Second,
+			CheckRedirect: panelRedirect,
 			Transport: &http.Transport{
 				MaxIdleConns:        10,
 				MaxIdleConnsPerHost: 10,
@@ -81,6 +84,7 @@ func (c *Client) ForNode(nodeID int) *Client {
 	return &Client{
 		baseURL:         c.baseURL,
 		batchCapability: c.batchCapability,
+		headerAuth:      c.headerAuth,
 		token:           c.token,
 		nodeID:          nodeID,
 		nodeType:        c.nodeType,
@@ -119,14 +123,26 @@ func (c *Client) HandshakeContext(ctx context.Context) (*HandshakeResponse, erro
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("handshake status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("handshake status %d", resp.StatusCode)
 	}
-
 	var hs HandshakeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
-		return nil, fmt.Errorf("decode handshake: %w", err)
+	dec := json.NewDecoder(resp.Body)
+	if err := dec.Decode(&hs); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+		return nil, errors.New("invalid handshake response")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if hs.WebSocket.Enabled && hs.WebSocket.WSURL != "" {
+		target, err := wsTarget(hs.WebSocket.WSURL, c.nodeID, c.machineID)
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(strings.ToLower(c.baseURL), "https://") && target.Scheme != "wss" {
+			return nil, errors.New("insecure WebSocket endpoint for HTTPS panel")
+		}
+	}
+	c.rememberHeaderAuth(hs.Capabilities.NodeHeaderAuthV1)
 	c.setBatchCapability(hs.Capabilities)
 	return &hs, nil
 }
@@ -276,7 +292,7 @@ func (c *Client) GetConfigContext(ctx context.Context) (*NodeConfig, string, err
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, "", fmt.Errorf("read config response: %w", err)
+		return nil, "", safeControlError("read config response", err)
 	}
 	cfg, err := decodeNodeConfig(body)
 	if err != nil {
@@ -394,7 +410,7 @@ func (c *Client) GetUsersContext(ctx context.Context) ([]User, string, error) {
 
 	var usersResp UsersResponse
 	if err := json.NewDecoder(resp.Body).Decode(&usersResp); err != nil {
-		return nil, "", fmt.Errorf("decode: %w", err)
+		return nil, "", safeControlError("decode users", err)
 	}
 
 	return usersResp.Users, resp.Header.Get("ETag"), nil
@@ -471,13 +487,12 @@ func (c *Client) GetMachineNodesContext(ctx context.Context) (*MachineNodesRespo
 		return nil, fmt.Errorf("%w: status %d", ErrMachineUnauthorized, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("machine nodes status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("machine nodes status %d", resp.StatusCode)
 	}
 
 	var out MachineNodesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode machine nodes: %w", err)
+		return nil, safeControlError("decode machine nodes", err)
 	}
 	if out.Nodes == nil {
 		return nil, errors.New("machine discovery response missing nodes array")
@@ -525,9 +540,11 @@ func (c *Client) injectAuth(m map[string]interface{}) {
 }
 
 // authQuery builds URL query parameters for GET requests.
-func (c *Client) authQuery() url.Values {
+func (c *Client) authQuery(header bool) url.Values {
 	q := url.Values{}
-	q.Set("token", c.token)
+	if !header {
+		q.Set("token", c.token)
+	}
 	if c.machineID > 0 {
 		q.Set("machine_id", strconv.Itoa(c.machineID))
 		if c.nodeID > 0 {
@@ -562,8 +579,7 @@ func (c *Client) postJSONContext(ctx context.Context, path string, payload map[s
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
+		return fmt.Errorf("POST %s: status %d", path, resp.StatusCode)
 	}
 	return nil
 }
@@ -583,8 +599,15 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 	if err != nil {
 		return nil, safeRequestError(method, path, err)
 	}
+	if !config.ValidPanelURL(req.URL) {
+		return nil, errors.New("invalid panel URL: use the HTTP(S) base path without credentials, query or fragment")
+	}
 	if method == http.MethodGet {
-		req.URL.RawQuery = c.authQuery().Encode()
+		header := c.HeaderAuth()
+		req.URL.RawQuery = c.authQuery(header).Encode()
+		if header {
+			req.Header.Set("Authorization", nodeAuthorization(c.token))
+		}
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -604,7 +627,7 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 		return nil, safeRequestError(method, path, err)
 	}
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == http.StatusNotModified {
 		c.apiSuccess.Add(1)
 	} else {
 		c.apiFailure.Add(1)
@@ -613,27 +636,6 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 	nlog.Use(c.appLog).Debug("panel response", "method", method, "path", path, "status", resp.StatusCode)
 	return resp, nil
 }
-
-// net/http includes the authenticated URL in transport errors. A malformed
-// redirect can also quote its query inside the underlying error message.
-func safeRequestError(method, path string, err error) error {
-	var urlErr *url.Error
-	for errors.As(err, &urlErr) {
-		err = urlErr.Err
-	}
-	if before, _, found := strings.Cut(err.Error(), "?"); found {
-		err = &queryRedactedError{cause: err, message: before + " [query omitted]"}
-	}
-	return &url.Error{Op: method, URL: path, Err: err}
-}
-
-type queryRedactedError struct {
-	cause   error
-	message string
-}
-
-func (e *queryRedactedError) Error() string { return e.message }
-func (e *queryRedactedError) Unwrap() error { return e.cause }
 
 // drainAndClose reads any remaining bytes (up to 512B) and closes the body.
 // This allows the HTTP transport to reuse the underlying TCP connection.

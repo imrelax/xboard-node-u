@@ -20,7 +20,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	xcore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/bandwidth"
+
 	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
@@ -206,7 +206,7 @@ func TestVisionLiveBandwidthAndMetering(t *testing.T) {
 	}
 	t.Cleanup(x.Stop)
 	inst := x.instance
-	bm := inst.GetFeature(bandwidth.ManagerType()).(bandwidth.Manager)
+	bm := &x.limitDispatcher.bandwidth
 	p := openVisionPair(t, port, u, cert)
 	if err := visionSend(p.client, p.server, 16384); err != nil {
 		t.Fatal(err)

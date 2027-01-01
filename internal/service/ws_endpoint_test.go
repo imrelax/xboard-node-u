@@ -16,7 +16,7 @@ import (
 func TestDiscoveryReplacesConnectedEndpointAndIsolatesRetiredFrames(t *testing.T) {
 	var endpoint atomic.Value
 	endpoint.Store("/a")
-	var bad atomic.Bool
+	var bad, announce atomic.Bool
 	accepted := make(chan string, 8)
 	closed := make(chan string, 8)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,8 +31,11 @@ func TestDiscoveryReplacesConnectedEndpointAndIsolatesRetiredFrames(t *testing.T
 				fmt.Fprint(w, `{"websocket":{"enabled":false}}`)
 				return
 			}
-			fmt.Fprintf(w, `{"websocket":{"enabled":true,"ws_url":"ws://%s%s"}}`, r.Host, path)
+			fmt.Fprintf(w, `{"capabilities":{"node_header_auth_v1":%t},"websocket":{"enabled":true,"ws_url":"ws://%s%s"}}`, announce.Load(), r.Host, path)
 		case "/a", "/b":
+			if r.URL.Query().Has("token") == announce.Load() || (r.Header.Get("Authorization") != "") != announce.Load() {
+				t.Error("incorrect credential source on WS takeover")
+			}
 			up := websocket.Upgrader{}
 			conn, e := up.Upgrade(w, r, nil)
 			if e != nil {
@@ -70,6 +73,15 @@ func TestDiscoveryReplacesConnectedEndpointAndIsolatesRetiredFrames(t *testing.T
 	}
 	s.applyPushDiscovery(ctx, s.discoverPush(ctx))
 	expect(accepted, "/a")
+	original := s.wsClient
+	retired := s.wsStatus
+	announce.Store(true)
+	s.applyPushDiscovery(ctx, s.discoverPush(ctx))
+	expect(closed, "/a")
+	expect(accepted, "/a")
+	if s.wsClient == original || s.wsStatus == retired {
+		t.Fatal("credential change did not isolate the old generation")
+	}
 	old := s.wsClient
 	events, status := s.wsEvents, s.wsStatus
 	s.applyPushDiscovery(ctx, s.discoverPush(ctx))

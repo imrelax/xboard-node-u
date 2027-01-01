@@ -2,11 +2,12 @@ package panel
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net/http"
-	"net/url"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -21,8 +22,10 @@ const (
 	WSEventConfigPending  = "config.pending"
 	WSEventSyncUsers      = "sync.users"
 	WSEventSyncUserDelta  = "sync.user.delta"
-	WSEventSyncDevices    = "sync.devices" // panel → node: global device state
-	WSEventSyncNodes      = "sync.nodes"   // panel → machine: node list changed
+	WSEventSyncDevices    = "sync.devices"  // panel → node: global device state
+	WSEventTrafficFlush   = "traffic.flush" // machine only, before changing node ownership
+	WSEventTrafficFlushed = "traffic.flushed"
+	WSEventSyncNodes      = "sync.nodes" // panel → machine: node list changed
 	WSEventMachineRevoked = "machine.revoked"
 	WSEventReportDevices  = "report.devices" // node → panel: report device snapshot
 )
@@ -38,6 +41,7 @@ type WSEvent struct {
 	// Device sync fields
 	DeviceUsers map[int][]string // userID -> IPs (for sync.devices)
 	NodeID      int
+	FlushReply  func(string) // replies on the same physical connection as the request
 
 	// Machine node discovery fields (for sync.nodes)
 	Nodes []MachineNode
@@ -94,11 +98,11 @@ type WSClientConfig struct {
 	BackoffInitial   time.Duration
 	BackoffMax       time.Duration
 	MachineID        int
+	HeaderAuth       bool
 }
 
 // WSClient connects to the panel's Workerman WS server using native WebSocket.
-// Authentication is done via query parameters (token + node_id) during the
-// WebSocket handshake — no separate auth step needed.
+// Credentials travel only during Upgrade, using the negotiated mode.
 type WSClient struct {
 	appLog   *nlog.NodeLog
 	wsURL    string // base WS URL, e.g. ws://panel.example.com:8076
@@ -120,7 +124,6 @@ type WSClient struct {
 
 // NewWSClient creates a new WebSocket client.
 // wsURL is the base WebSocket URL (e.g. "ws://panel.example.com:8076").
-// token and nodeID are used for authentication via query parameters.
 func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onEvent func(WSEvent), onStatus func(WSStatusChange), onPing func() map[string]interface{}) *WSClient {
 	// Apply defaults
 	if cfg.StatusInterval == 0 {
@@ -146,6 +149,8 @@ func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onE
 		onPing:   onPing,
 	}
 }
+
+func (w *WSClient) HeaderAuth() bool { return w.cfg.HeaderAuth }
 
 func (w *WSClient) IsConnected() bool { return w.connected.Load() }
 
@@ -203,27 +208,27 @@ func (w *WSClient) Run(ctx context.Context) {
 }
 
 func (w *WSClient) connect(ctx context.Context) error {
-	u, err := url.Parse(w.wsURL)
+	u, err := wsTarget(w.wsURL, w.nodeID, w.cfg.MachineID)
 	if err != nil {
-		return fmt.Errorf("parse ws url: %w", err)
+		return err
 	}
-	q := u.Query()
-	q.Set("token", w.token)
-	if w.cfg.MachineID > 0 {
-		q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
+	headers := http.Header{}
+	if w.cfg.HeaderAuth {
+		headers.Set("Authorization", nodeAuthorization(w.token))
 	} else {
-		q.Set("node_id", strconv.Itoa(w.nodeID))
+		q := u.Query()
+		q.Set("token", w.token)
+		u.RawQuery = q.Encode()
 	}
-	u.RawQuery = q.Encode()
-
-	nlog.Use(w.appLog).Debug("ws connecting", "host", u.Host)
-
-	dialer := websocket.Dialer{
-		HandshakeTimeout: w.cfg.HandshakeTimeout,
-	}
-	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
+	nlog.Use(w.appLog).Debug("ws connecting", "header_auth", w.cfg.HeaderAuth)
+	dialer := websocket.Dialer{HandshakeTimeout: w.cfg.HandshakeTimeout}
+	conn, resp, err := dialer.DialContext(ctx, u.String(), headers)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		if resp != nil {
+			resp.Body.Close()
+			return fmt.Errorf("ws upgrade: HTTP %d", resp.StatusCode)
+		}
+		return safeControlError("ws dial", err)
 	}
 	defer conn.Close()
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -235,23 +240,23 @@ func (w *WSClient) connect(ctx context.Context) error {
 	_ = conn.SetReadDeadline(time.Now().Add(w.cfg.HandshakeTimeout))
 	var firstMsg wsMessage
 	if err := conn.ReadJSON(&firstMsg); err != nil {
-		return fmt.Errorf("read auth response: %w", err)
+		return safeControlError("ws read auth response", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(w.readIdle))
-	nlog.Use(w.appLog).Debug("ws recv", "event", firstMsg.Event, "bytes", len(firstMsg.Data))
-
 	if firstMsg.Event == "error" {
-		var errData struct {
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(firstMsg.Data, &errData); err != nil {
-			return fmt.Errorf("auth failed (unable to parse error: %v)", err)
-		}
-		return fmt.Errorf("auth failed: %s", errData.Message)
+		return errors.New("ws authentication failed")
+	}
+	if firstMsg.Event != "auth.success" && !isDataEvent(firstMsg.Event) {
+		return errors.New("unexpected ws auth response")
 	}
 
 	// writeCh decouples data collection from network I/O.
-	writeCh := make(chan wsMessage, 16)
+	capacity := 16
+	if w.cfg.MachineID > 0 {
+		// One admin page can flush a whole group of idle nodes at once.
+		capacity += maxFlushNodes
+	}
+	writeCh := make(chan wsMessage, capacity)
 	w.writeCh.Store(&writeCh)
 	defer w.writeCh.Store(nil)
 
@@ -288,7 +293,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return
 			}
-			nlog.Use(w.appLog).Debug("ws recv", "event", msg.Event, "bytes", len(msg.Data))
+			nlog.Use(w.appLog).Debug("ws recv", "bytes", len(msg.Data))
 			w.handleMessage(msg)
 			if msg.Event == "ping" {
 				select {
@@ -310,7 +315,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 			return nil
 
 		case err := <-errCh:
-			return fmt.Errorf("read: %w", err)
+			return safeControlError("ws read", err)
 
 		case <-reportTicker.C:
 			// Send periodic node.status via WebSocket
@@ -333,38 +338,30 @@ func (w *WSClient) connect(ctx context.Context) error {
 			nlog.Use(w.appLog).Debug("ws send", "event", msg.Event, "bytes", len(msg.Data))
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(msg); err != nil {
-				return fmt.Errorf("write: %w", err)
+				return safeControlError("ws write", err)
 			}
 		}
 	}
 }
 
+func isDataEvent(name string) bool {
+	switch name {
+	case WSEventSyncConfig, WSEventConfigPending, WSEventSyncUsers, WSEventSyncUserDelta, WSEventSyncDevices, WSEventSyncNodes, WSEventMachineRevoked, WSEventTrafficFlush:
+		return true
+	}
+	return false
+}
+
 func (w *WSClient) handleMessage(msg wsMessage) {
-	switch msg.Event {
-	case "ping":
-		// Server ping — handled by the pong timer reset above
+	switch {
+	case msg.Event == "ping":
 		nlog.Use(w.appLog).Debug("ws received ping")
-
-	case "auth.success":
+	case msg.Event == "auth.success":
 		nlog.Use(w.appLog).Debug("ws auth confirmed")
-
-	case WSEventSyncConfig, WSEventConfigPending:
+	case isDataEvent(msg.Event):
 		w.handleDataEvent(msg)
-
-	case WSEventSyncUsers:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncUserDelta:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncDevices:
-		w.handleDataEvent(msg)
-
-	case WSEventSyncNodes, WSEventMachineRevoked:
-		w.handleDataEvent(msg)
-
 	default:
-		nlog.Use(w.appLog).Debug("ws unknown event", "event", msg.Event)
+		nlog.Use(w.appLog).Debug("ws unknown event")
 	}
 }
 
@@ -449,14 +446,14 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		}
 		if err != nil || !addressed || (w.cfg.MachineID > 0 && event.NodeID == 0) {
 			event.Type, event.Config = WSEventConfigPending, nil
-			nlog.Use(w.appLog).Warn("ws: incompatible or unaddressed configuration", "node_id", event.NodeID, "error", err)
+			nlog.Use(w.appLog).Warn("ws: incompatible or unaddressed configuration", "node_id", event.NodeID)
 		}
 
 	case WSEventSyncUsers:
 		nlog.Use(w.appLog).Debug("ws sync users event received")
 		p, err := decodeSyncUsers(msg.Data)
 		if err != nil {
-			nlog.Use(w.appLog).Warn("ws: cannot decode users payload", "error", err)
+			nlog.Use(w.appLog).Warn("ws: cannot decode users payload")
 			return
 		}
 		if p.Users == nil {
@@ -471,7 +468,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		if err := json.Unmarshal(msg.Data, &p); err != nil {
 			p = syncUserDeltaPayload{}
 			if err := decodeData(msg.Data, &p); err != nil {
-				nlog.Use(w.appLog).Warn("ws: cannot decode user delta payload", "error", err)
+				nlog.Use(w.appLog).Warn("ws: cannot decode user delta payload")
 				return
 			}
 		}
@@ -491,7 +488,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		nlog.Use(w.appLog).Debug("ws sync devices event received")
 		var p syncDevicesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Use(w.appLog).Warn("ws: cannot decode devices payload", "error", err)
+			nlog.Use(w.appLog).Warn("ws: cannot decode devices payload")
 			return
 		}
 		event.DeviceUsers = p.Users
@@ -505,17 +502,57 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			(denial.Code != http.StatusUnauthorized && denial.Code != http.StatusForbidden) {
 			return
 		}
+	case WSEventTrafficFlush:
+		w.handleTrafficFlush(msg.Data)
+		return
 	case WSEventSyncNodes:
 		nlog.Use(w.appLog).Info("ws sync nodes event received (machine node list changed)")
 		var p syncNodesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Use(w.appLog).Warn("ws: cannot decode nodes payload", "error", err)
+			nlog.Use(w.appLog).Warn("ws: cannot decode nodes payload")
 			return
 		}
 		event.Nodes = p.Nodes
 	}
 
 	w.onEvent(event)
+}
+
+const maxFlushNodes = 500
+
+// A late reply must never go through a replacement connection. Decode the
+// entire request before dispatching any child, without weakly typed IDs.
+func (w *WSClient) handleTrafficFlush(raw json.RawMessage) {
+	var request struct {
+		ID    string `json:"request_id"`
+		Nodes []int  `json:"node_ids"`
+	}
+	queue := w.sendQueue()
+	if w.cfg.MachineID <= 0 || queue == nil || json.Unmarshal(raw, &request) != nil ||
+		len(request.ID) != 32 || len(request.Nodes) == 0 || len(request.Nodes) > maxFlushNodes {
+		return
+	}
+	if _, err := hex.DecodeString(request.ID); err != nil {
+		return
+	}
+	seen := make(map[int]bool, len(request.Nodes))
+	for _, id := range request.Nodes {
+		if id <= 0 || seen[id] {
+			return
+		}
+		seen[id] = true
+	}
+	for _, id := range request.Nodes {
+		w.onEvent(WSEvent{Type: WSEventTrafficFlush, NodeID: id, FlushReply: func(status string) {
+			data, _ := json.Marshal(map[string]any{"request_id": request.ID, "node_id": id, "status": status})
+			select {
+			case queue <- wsMessage{Event: WSEventTrafficFlushed, Data: data, Timestamp: time.Now().Unix()}:
+			default:
+				// A congested or retired socket leaves this node unconfirmed.
+				nlog.Use(w.appLog).Warn("ws write channel full, traffic flush not confirmed")
+			}
+		}})
+	}
 }
 
 // A missing ID allows the other envelope field to identify the child. Reject

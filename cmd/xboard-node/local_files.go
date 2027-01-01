@@ -83,6 +83,14 @@ func validateLocalSetting(node config.LocalFileSettings) (string, error) {
 			source += " or inline kernel configuration (" + strings.Join(inline, ", ") + ")"
 		}
 	}
+	var diagnostic *xray.PreflightConfigError
+	if errors.As(err, &diagnostic) {
+		detail := ""
+		if path != "" && strings.HasPrefix(diagnostic.Source, "kernel.custom_config") {
+			detail = fmt.Sprintf(" file %q", path)
+		}
+		return diagnostic.Source, fmt.Errorf("instance %s node %d%s: %w", node.Instance, node.NodeID, detail, err)
+	}
 	var rule *singbox.PreflightRuleError
 	if errors.As(err, &rule) {
 		if rule.Source != "" {
@@ -146,6 +154,12 @@ func checkUpgradeSettings(nodes []config.LocalFileSettings) error {
 				target = "standalone"
 			} else if node.NodeID == 0 {
 				target = "shared"
+			}
+			// The Xray diagnostic contains only generated positions and
+			// fixed field names and reasons. Do not expose paths or parser text.
+			var diagnostic *xray.PreflightConfigError
+			if errors.As(err, &diagnostic) {
+				source = diagnostic.Error()
 			}
 			return fmt.Errorf("local preflight failed: instance %q %s kernel %q %s", node.Instance, target, kind, source)
 		}

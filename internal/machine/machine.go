@@ -586,7 +586,7 @@ func (o *Orchestrator) reportMachineStatus(ctx context.Context) {
 func (o *Orchestrator) tryStartWS(ctx context.Context, generation uint64) {
 	hs, err := o.client.HandshakeContext(ctx)
 	if err != nil {
-		nlog.Use(o.appLog).Warn("machine ws handshake failed, REST only", "error", err)
+		nlog.Use(o.appLog).Warn("machine ws handshake failed, REST only", "auth_negotiated", o.client.AuthNegotiated(), "error", err)
 		return
 	}
 	o.wsDispatchMu.Lock()
@@ -602,11 +602,13 @@ func (o *Orchestrator) tryStartWS(ctx context.Context, generation uint64) {
 		return
 	}
 
-	if o.ws.Load() != nil && o.wsEndpoint == hs.WebSocket.WSURL {
+	header := o.client.HeaderAuth()
+	if current := o.ws.Load(); current != nil && o.wsEndpoint == hs.WebSocket.WSURL && current.HeaderAuth() == header {
 		return
 	}
 	o.retireWSLocked()
 	wsCfg := panel.WSClientConfig{
+		HeaderAuth:       header,
 		StatusInterval:   time.Duration(o.cfg.WS.StatusInterval) * time.Second,
 		HandshakeTimeout: time.Duration(o.cfg.WS.HandshakeTimeout) * time.Second,
 		BackoffInitial:   time.Duration(o.cfg.WS.BackoffInitial) * time.Second,
@@ -676,6 +678,25 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 	}
 
 	nodeID := event.NodeID
+	if event.Type == panel.WSEventTrafficFlush {
+		o.mu.Lock()
+		h := o.nodes[nodeID]
+		if h == nil || !h.ready || h.svc == nil || o.stopPending {
+			o.mu.Unlock()
+			event.FlushReply("failed")
+			return
+		}
+		o.mu.Unlock()
+		h.svc.RequestTrafficFlush(func(status string) {
+			o.mu.Lock()
+			current := !o.stopPending && o.nodes[nodeID] == h
+			o.mu.Unlock()
+			if current {
+				event.FlushReply(status)
+			}
+		})
+		return
+	}
 	if nodeID == 0 {
 		if event.Type == panel.WSEventConfigPending {
 			// Each child fetches its own authoritative snapshot. An ambiguous

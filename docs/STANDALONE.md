@@ -1,5 +1,7 @@
 # 无面板独立运行（裸核运行）
 
+Xray 升级前可用 `xboard-node -check-config -c /实际路径/config.yml` 核对本地输入。自定义出站的兼容范围见[迁移说明](UPGRADE-XRAY-26.12.md)。
+
 独立模式通过 `standalone` 读取本地节点和用户，不需要面板地址、通信密钥或机器 ID，不向面板同步用户或上报流量。代理仍由 xboard-node-u 内嵌的内核运行，配置格式为本项目的 YAML。
 
 需要在服务端自定义 DNS、出站或高级路由时，可在该独立实例的 `kernel.custom_config` 引用本地文件，详见 [自定义内核配置](CUSTOM-CONFIG.md)。此功能也适用于机器模式和面板单节点模式。
@@ -98,7 +100,7 @@ health_port: 0
 
 完整文件见 [Xray Reality 原生回落示例](../examples/standalone-xray-reality-fallback.yml.example)。如果要“Reality 偷自己”，应把 **`tls_settings.dest`** 改成自己网站的 HTTPS 地址，例如 `127.0.0.1:8443`；该网站须支持 TLS 1.3，证书匹配原 `server_name`。不要通过 `fallbacks` 覆盖目标。
 
-Reality 不使用普通 TLS 的 `tls_settings.alpn` 来强制协商协议。当前嵌入的 Xray 26.11.9 在已认证 Reality 连接中协商的 ALPN 为空，非空 `alpn` 规则可能不会命中；通常省略该条件，并保留一条默认规则。规则按实际连接状态匹配，不会将它强制改成 HTTP/1.1。
+Reality 不使用普通 TLS 的 `tls_settings.alpn` 来强制协商协议。当前嵌入的 Xray 26.12.31 在已认证 Reality 连接中协商的 ALPN 为空，非空 `alpn` 规则可能不会命中；通常省略该条件，并保留一条默认规则。规则按实际连接状态匹配，不会将它强制改成 HTTP/1.1。
 
 ### 普通 TLS：列表写法不变
 

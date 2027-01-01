@@ -4,14 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
+	"testing"
+	"time"
+
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	xcore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/infra/conf/serial"
-	"net"
-	"testing"
-	"time"
 )
 
 func TestUpgradeXUDP(t *testing.T) {
@@ -37,7 +37,7 @@ func TestUpgradeXUDP(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(map[string]any{"log": map[string]any{"loglevel": "error"}, "outbounds": []any{map[string]any{"protocol": "vless", "settings": map[string]any{"packetEncoding": "xudp", "vnext": []any{map[string]any{"address": "127.0.0.1", "port": n.ServerPort, "users": []any{map[string]any{"id": testUsers[0].UUID, "encryption": "none"}}}}}, "mux": map[string]any{"enabled": true, "concurrency": 4, "xudpConcurrency": 2}}}})
-	pb, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+	pb, err := loadCompatClient(raw)
 	if err != nil {
 		t.Fatal(err)
 	}

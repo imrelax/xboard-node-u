@@ -13,7 +13,7 @@ import (
 )
 
 func TestAuditTLSShutdownNotification(t *testing.T) {
-	x, n, roster := auditNode(t, "vless")
+	x, _, roster := auditNode(t, "vless")
 	crt := upgradeCertificate(t)
 	pair, e := tls.X509KeyPair(crt.CertPEM, crt.KeyPEM)
 	if e != nil {
@@ -35,7 +35,7 @@ func TestAuditTLSShutdownNotification(t *testing.T) {
 		t.Fatal(e)
 	}
 	wrapper := &xtransport.Conn{Conn: native}
-	a, e := toMemoryUser("vless", n, roster[0])
+	a, e := testNativeGrant(x, roster[0].ID)
 	if e != nil || !x.limitDispatcher.registerManagedSession(context.Background(), a, wrapper) {
 		t.Fatal("register")
 	}

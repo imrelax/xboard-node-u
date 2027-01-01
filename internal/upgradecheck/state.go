@@ -72,14 +72,22 @@ func Label(index int, id string) string {
 // LabelInputs uses the same instance references for preflight and startup.
 func LabelInputs(out io.Writer, instances []*config.Config, files []config.LocalFileSettings) {
 	labels := make(map[string]string, len(instances))
+	// The local input describes the server, never the client's Mux switch.
+	// A machine with unknown children may eventually select Xray for XHTTP.
+	mayUseXray := false
 	for i, c := range instances {
 		labels[c.InstanceID] = Label(i, c.InstanceID)
+		mayUseXray = mayUseXray || c.Kernel.Type == "xray" || c.IsMachineMode()
 	}
 	for i, f := range files {
+		mayUseXray = mayUseXray || f.Kernel.Type == "xray" || f.SyntaxOnly
 		files[i].Instance = labels[f.Instance]
 		if f.SyntaxOnly {
 			fmt.Fprintf(out, "instance %q: local syntax only, native checks deferred until discovery\n", files[i].Instance)
 		}
+	}
+	if mayUseXray {
+		fmt.Fprintln(out, "Xray: local checks cannot determine whether a client enables Mux. Verify with the actual client settings.")
 	}
 }
 

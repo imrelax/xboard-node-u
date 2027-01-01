@@ -24,7 +24,6 @@ import (
 	"github.com/cedar2025/xboard-node/internal/panel"
 	xnet "github.com/xtls/xray-core/common/net"
 	xcore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
 func TestPanelFallbackRealTLSRealityAndAuthorizedProxy(t *testing.T) {
@@ -105,7 +104,7 @@ func TestPanelFallbackRealTLSRealityAndAuthorizedProxy(t *testing.T) {
 					transport = M{"network": "tcp", "security": "reality", "realitySettings": M{"serverName": "localhost", "fingerprint": "chrome", "password": base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()), "shortId": "0123456789abcdef", "spiderX": "/"}}
 				}
 				raw, _ := json.Marshal(M{"log": M{"loglevel": "error"}, "outbounds": []M{{"protocol": protocol, "settings": settings, "streamSettings": transport}}})
-				pb, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+				pb, err := loadCompatClient(raw)
 				if err != nil {
 					t.Fatal(err)
 				}

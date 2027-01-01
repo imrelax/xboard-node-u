@@ -82,7 +82,7 @@ func (r logRow) hasParams() bool {
 
 type logList struct {
 	rows             []logRow
-	messages         []string
+	messages         []logText
 	nodes, instances int
 	active, history  bool
 }
@@ -132,20 +132,20 @@ func (l *logList) order() {
 	}
 	l.instances = len(ids)
 }
-func (l *logList) warn(msg string) { l.messages = append(l.messages, msg) }
+func (l *logList) warn(msg logText) { l.messages = append(l.messages, msg) }
 
-func logBudgetNotice(b logstore.HistoryBudget) string {
+func logBudgetNotice(b logstore.HistoryBudget) logText {
 	// Treat the catalog as input. Never pass through a free-form reason.
-	size := func(p logstore.HistoryLimits) string {
-		return fmt.Sprintf("%d MiB × %d 段，%d 天", p.SegmentMiB, p.Segments, p.RetentionDays)
+	size := func(p logstore.HistoryLimits) logText {
+		return msgBudget.format(p.SegmentMiB, p.Segments, p.RetentionDays)
 	}
 	switch b.Reason {
 	case "history_budget_rejected":
-		return "历史容量调整被拒绝。请求 " + size(b.Rejected) + "，仍使用 " + size(b.Effective) + "。"
+		return msgRejected.format(size(b.Rejected), size(b.Effective))
 	case "history_write_paused":
-		return "为保护已有历史，已暂停写入。请求 " + size(b.Rejected) + "，请调大容量后重载。留存记录仍可查询。"
+		return msgPaused.format(size(b.Rejected))
 	}
-	return ""
+	return logText{}
 }
 
 func (d logDeployment) serviceStopped() bool {
@@ -154,21 +154,20 @@ func (d logDeployment) serviceStopped() bool {
 
 type logHistoryState struct {
 	current      bool // The publishing process is still live, even if history is paused.
-	source, stop string
+	source, stop logText
 }
 
-func (s logHistoryState) notice(fallback string) string {
-	if s.stop != "" {
-		return s.source + s.stop
+func (s logHistoryState) notice(fallback logText) logText {
+	if !s.stop.empty() {
+		fallback = s.stop
 	}
-	return s.source + fallback
+	return s.source.then(fallback)
 }
 
 // A cold start with history off leaves the prior catalog untouched. Conversely,
 // a live process can pause history or reject the YAML without exiting. Do not
 // use the writer lock or the installed configuration to decide process identity.
 func (d logDeployment) historyState(c logstore.Catalog) logHistoryState {
-	const off = "配置已关闭历史写入，已有记录仍可查询。"
 	replaced := d.managed && d.state == "active" && d.pid > 0 && c.Process.PID > 0 && d.pid != c.Process.PID
 	previous := c.Stopped || replaced || d.serviceStopped()
 	if !previous && c.Process.Live() {
@@ -178,33 +177,33 @@ func (d logDeployment) historyState(c logstore.Catalog) logHistoryState {
 		}
 		switch {
 		case c.DisabledByConfig:
-			s.stop = off
+			s.stop = msgDisabled
 		case c.Budget.Reason == "history_write_paused":
 			s.stop = logBudgetNotice(c.Budget)
 		default:
-			s.stop = "历史已停写，可查看留存记录。"
+			s.stop = msgStopped
 		}
 		return s
 	}
 
 	// Never issue operational advice based on an old or unverified catalog.
-	s := logHistoryState{source: "无法核实历史目录所属进程，仅显示留存记录。"}
+	s := logHistoryState{source: msgUnverifiedWriter}
 	if previous {
-		s.source = "历史来自上次运行，目录更新于 " + logTime(c.Updated) + "。"
+		s.source = msgPrevious.format(logTime(c.Updated))
 		if d.serviceStopped() {
-			s.source = "服务已停止。" + s.source
+			s.source = msgServiceStopped.then(s.source)
 		}
 	}
 	switch {
 	case d.configOK && d.disabled:
-		s.stop = off
+		s.stop = msgDisabled
 	case c.DisabledByConfig:
 		// The catalog keeps its last budget decision even after manual off.
-		s.stop = "当时配置已关闭历史写入，当前写入状态无法确认。"
+		s.stop = msgWasDisabled
 	case c.Budget.Reason == "history_write_paused":
-		s.stop = "曾因容量保护暂停写入，当前写入状态无法确认。"
+		s.stop = msgWasPaused
 	case c.Budget.Reason == "history_budget_rejected":
-		s.stop = "曾拒绝历史容量调整，当前生效容量无法确认。"
+		s.stop = msgWasRejected
 	}
 	return s
 }
@@ -213,13 +212,13 @@ func (cl logClient) inventory() logList {
 	var l logList
 	d := cl.observe()
 	if d.managed && !d.configOK {
-		l.warn("配置不可读或验证未完成，仅显示可核验的最后记录。")
+		l.warn(msgConfigUnknown)
 	}
 	if !d.managed {
-		l.warn("未检测到本机服务管理器，以下为本地留存目录。")
+		l.warn(msgUnmanaged)
 	}
 	if d.configOK && len(d.instances) == 0 {
-		l.warn("当前未绑定实例，可查看进程日志或历史绑定。")
+		l.warn(msgNoBindings)
 	}
 	r, err := logstore.OpenReader(cl.dir, cl.state)
 	var c logstore.Catalog
@@ -228,11 +227,11 @@ func (cl logClient) inventory() logList {
 		c, err = r.Catalog()
 	}
 	if err != nil {
-		l.warn(queryError(err).Error())
+		l.warn(queryErrorText(err))
 		if d.configOK && d.disabled {
-			l.warn("配置已关闭历史写入。")
+			l.warn(msgDisabledNoHistory)
 		}
-		l.warn(logRawHelp)
+		l.warn(msgRawHelp)
 		for i, inst := range d.instances {
 			l.addUnresolved(inst, i+1)
 		}
@@ -241,25 +240,25 @@ func (cl logClient) inventory() logList {
 	}
 	links, proof := r.CheckLinks(c)
 	if proof != nil {
-		l.warn("无法验证绑定映射，运行状态未知。可按完整绑定标识查询历史。")
+		l.warn(msgLinkUnknown)
 	}
 	if c.History.Dropped > 0 || c.History.Partial > 0 || c.History.Fault != "" {
-		l.warn(fmt.Sprintf("历史存在缺口或写入异常。丢弃 %d，部分写入 %d。", c.History.Dropped, c.History.Partial))
+		l.warn(msgWriteProblems.format(c.History.Dropped, c.History.Partial))
 	}
 	state := d.historyState(c)
 	writing := state.current && r.Writing(c) && d.confirms(c)
-	if msg := state.notice(""); msg != "" {
+	if msg := state.notice(logText{}); !msg.empty() {
 		l.warn(msg)
 	}
 	if state.current && c.Enabled {
-		if msg := logBudgetNotice(c.Budget); msg != "" {
+		if msg := logBudgetNotice(c.Budget); !msg.empty() {
 			l.warn(msg)
 		}
 		if !writing {
-			l.warn("无法确认当前写入进程，显示最后记录。")
+			l.warn(msgWriterUnknown)
 		}
 		if d.configOK && d.disabled {
-			l.warn("配置要求停写，当前进程仍报告历史已开启。")
+			l.warn(msgOffStillActive)
 		}
 	}
 	l.active = writing && proof == nil && d.managed && d.configOK
@@ -306,10 +305,10 @@ func (cl logClient) inventory() logList {
 		l.rows = append(l.rows, row)
 	}
 	if len(l.rows) == 0 && len(d.instances) > 0 {
-		l.warn("绑定版本与目录不一致，请刷新或选择 H 查看旧历史。")
+		l.warn(msgCatalogMismatch)
 	}
 	if len(d.instances) > 0 && d.configOK && len(linked) < len(d.instances) {
-		l.warn("部分配置未匹配到当前目录，请刷新或按 H 查看历史。")
+		l.warn(msgMissingLinks)
 	}
 	l.order()
 	return l
@@ -327,7 +326,7 @@ func (cl logClient) previous(ctx context.Context) (logList, error) {
 		return l, err
 	}
 	if rep.Bad != 0 || rep.Incomplete || rep.Gap {
-		l.warn("历史存在缺口或无法确认完整性，仅列出可核验的绑定。")
+		l.warn(msgPartialHistory)
 	}
 	for _, e := range entries {
 		l.rows = append(l.rows, logRow{Entry: e})
@@ -337,13 +336,13 @@ func (cl logClient) previous(ctx context.Context) (logList, error) {
 }
 
 func (l logList) selectRow(i int, next logList) (logRow, error) {
-	stale := &logError{2, "清单或绑定已变化，请按 R 刷新，或按 H 查看旧历史。"}
+	stale := &logError{2, msgStaleList}
 	if i < 1 || i > len(l.rows) || i > len(next.rows) || l.history != next.history {
 		return logRow{}, stale
 	}
 	old, row := l.rows[i-1], next.rows[i-1]
 	if old.BindingID == "" {
-		return logRow{}, &logError{3, "此配置尚无可验证的日志绑定，请刷新或选择历史。"}
+		return logRow{}, &logError{3, msgNoBinding}
 	}
 	if old.BindingID != row.BindingID || old.InstanceRef != row.InstanceRef || old.NodeID != row.NodeID || old.Scope != row.Scope {
 		return logRow{}, stale
@@ -351,83 +350,92 @@ func (l logList) selectRow(i int, next logList) (logRow, error) {
 	return row, nil
 }
 
-func logTime(t time.Time) string {
+func logTime(t time.Time) logText {
 	if t.IsZero() {
-		return "未知"
+		return msgUnknown
 	}
-	return t.Local().Format("2006-01-02 15:04:05.000 -0700")
+	return logLiteral(t.Local().Format("2006-01-02 15:04:05.000 -0700"))
 }
-func logKernel(k string) string {
+
+func logKernel(k string) logText {
 	switch k {
 	case "singbox":
-		return "sing-box"
+		return logLiteral("sing-box")
 	case "xray":
-		return "Xray"
+		return logLiteral("Xray")
 	}
-	return "未知"
+	return msgUnknown
 }
-func logEndpoint(e logstore.Entry) string {
-	p, port := strings.ToUpper(e.Protocol), "未知"
-	if p == "" {
-		p = "未知"
+
+func logEndpoint(e logstore.Entry) logText {
+	p, port := msgUnknown, msgUnknown
+	if e.Protocol != "" {
+		p = logLiteral(strings.ToUpper(e.Protocol))
 	}
 	if e.ListenPort > 0 {
-		port = strconv.Itoa(e.ListenPort)
+		port = logLiteral(strconv.Itoa(e.ListenPort))
 	}
-	return p + " / " + port
+	return p.plus(logLiteral(" / ")).plus(port)
 }
-func logMode(e logevent.Identity) string {
+
+func logMode(e logevent.Identity) logText {
 	switch e.Mode {
 	case "standalone":
-		return "独立运行"
+		return msgStandalone
 	case "machine":
-		return fmt.Sprintf("机器 %d", e.MachineID)
+		return msgMachine.format(e.MachineID)
 	}
-	return "静态"
+	return msgStatic
 }
-func logTarget(e logevent.Identity) string {
+
+func logTarget(e logevent.Identity) logText {
 	if e.Scope == "process" {
-		return "进程"
+		return msgProcess
 	}
 	if e.Scope == "instance" {
-		return "实例"
+		return msgInstance
 	}
 	if e.Mode == "standalone" {
-		return "本地"
+		return msgLocal
 	}
-	return "节点 " + strconv.Itoa(e.NodeID)
+	return msgNode.plus(logLiteral(strconv.Itoa(e.NodeID)))
 }
-func logState(e logstore.Entry) string {
+
+func logState(e logstore.Entry) logText {
 	if e.Scope == "instance" && (e.Status == "configured" || e.Status == "discovering") {
-		return "尚无已确认子节点"
+		return msgNoChildren
 	}
-	s := map[string]string{"running": "运行中", "stopped": "已停止", "waiting": "等待用户", "failed": "失败", "stopping": "正在停止", "starting": "启动中", "historical": "历史只读", "configured": "已配置", "discovering": "发现中"}
-	if s[e.Status] != "" {
-		return s[e.Status]
+	if label, ok := logStates[e.Status]; ok {
+		return label
 	}
-	return "未知"
+	return msgUnknown
 }
-func logLine(e logstore.Event, withOwner bool) string {
-	t := e.Time.Local().Format("15:04:05.000")
+
+// Only localize annotations supplied by the viewer. Keep the event itself
+// untouched, including log levels, module names, phases and message text.
+func logLine(e logstore.Event, withOwner bool, lang logLanguage) string {
+	var t string
 	source := "node-u"
 	if e.Source == "kernel" {
-		source = logKernel(e.Kernel)
+		source = logKernel(e.Kernel)[lang]
 		if e.Kernel == "" {
 			source = "kernel"
 		}
 	}
 	owner := ""
 	if withOwner {
-		t = logTime(e.Time)
+		t = logTime(e.Time)[lang]
 		if e.Scope == "process" {
-			owner = "[进程] "
+			owner = "[" + msgProcess[lang] + "] "
 		} else {
-			owner = "[" + e.InstanceRef + " " + logTarget(e.Identity) + " " + e.BindingID + "] "
+			owner = "[" + e.InstanceRef + " " + logTarget(e.Identity)[lang] + " " + e.BindingID + "] "
 		}
+	} else {
+		t = e.Time.Local().Format("15:04:05.000")
 	}
 	suffix := ""
 	if e.Truncated {
-		suffix = " [已截断]"
+		suffix = msgTruncated[lang]
 	}
 	if e.Phase == "failed" || e.Phase == "starting" || e.Phase == "retiring" {
 		suffix += " [" + e.Phase + "]"

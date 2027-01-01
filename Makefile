@@ -29,7 +29,7 @@ prepare:
 	go run ./scripts/prepare-transports
 	go run ./scripts/verify-prepared
 
-.PHONY: build build-prepared clean test docker install build-linux build-linux-arm64 build-all
+.PHONY: build build-prepared clean test test-xray-patches docker install build-linux build-linux-arm64 build-all
 
 # Build for current platform
 build: prepare
@@ -53,9 +53,12 @@ build-linux-arm64: prepare
 # Build all platforms
 build-all: build-linux
 
-# Run tests
-test: prepare
+# The replaced Xray module is outside the main module's ./... patterns.
+test-xray-patches: prepare
 	go run ./scripts/verify-prepared -packages "$(BUILD_TAGS)"
+	go run ./scripts/test-xray-patches -tags "$(BUILD_TAGS)"
+
+test: test-xray-patches
 	go test -tags "$(BUILD_TAGS)" -v -race -count=1 ./internal/... ./cmd/... ./scripts/...
 	go test -mod=readonly -tags "$(BUILD_TAGS)" -v -race -count=2 -run '^(TestPreparedRuleSetKeepsConcurrentRefresh|TestRuleSetCacheReadsOlderRecords|TestPublishedCachePrecedesUpdater|TestConfirmedMemorySnapshot304AndRejectedResponses|TestLocalWatch.*)$$' github.com/sagernet/sing-box/experimental/cachefile github.com/sagernet/sing-box/route/rule
 

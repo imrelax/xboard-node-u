@@ -3,6 +3,11 @@ package xray
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"os"
+	"testing"
+	"time"
+
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -10,12 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	xn "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
 	"golang.org/x/time/rate"
-	"net"
-	"os"
-	"testing"
-	"time"
 )
 
 func TestLoopbackUDP(t *testing.T) {
@@ -58,13 +58,16 @@ func TestLoopbackUDP(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer x.Stop()
-			user, err := toMemoryUser("vless", sp, u)
+			um, err := x.getUserManager()
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			user := um.GetUser(context.Background(), userEmail(u.ID))
+			if user == nil {
+				t.Fatal("missing installed account")
+			}
+			ctx, cancel := context.WithTimeout(x.instance.Ctx, 6*time.Second)
 			defer cancel()
-			ctx = context.WithValue(ctx, core.XrayKey(1), x.instance)
 			ctx = session.ContextWithInbound(ctx, &session.Inbound{User: user, Tag: "vless-in", Source: xn.UDPDestination(xn.LocalHostIP, 32661)})
 			addr := xn.DomainAddress(host)
 			if mode == "metadata-ip" || mode == "direct-ip" {

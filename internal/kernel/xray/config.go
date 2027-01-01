@@ -27,32 +27,43 @@ func (owner configBuilder) buildConfig(kcfg config.KernelConfig, nc *model.NodeS
 	return owner.buildWithCustom(kcfg, nc, users, tc, custom)
 }
 
+func outboundDefaults(kcfg config.KernelConfig, nc *model.NodeSpec) (bool, bool) {
+	tags := map[string]bool{}
+	for _, co := range nc.CustomOutbounds {
+		tags[strings.ToLower(co.Tag)] = true
+	}
+	for _, co := range kcfg.CustomOutbound {
+		tag, _ := co["tag"].(string)
+		tags[strings.ToLower(tag)] = true
+	}
+	return !tags["direct"], !tags["block"]
+}
+
 func (owner configBuilder) buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
 	var outbounds []M
-	tags := make(map[string]bool)
+	direct, block := outboundDefaults(kcfg, nc)
 
 	// Panel-defined custom outbounds (structured, converted to Xray native)
 	for _, co := range nc.CustomOutbounds {
 		outbounds = append(outbounds, outboundConfigToXray(co))
-		tags[strings.ToLower(co.Tag)] = true
 	}
 
 	// Static outbounds from local config file
 	for _, co := range kcfg.CustomOutbound {
-		tag, _ := co["tag"].(string)
-		if tag != "" {
-			tags[strings.ToLower(tag)] = true
-		}
 		outbounds = append(outbounds, M(co))
 	}
 
 	// Add default outbounds only if not already defined (Issue #1: Panel priority)
-	if !tags["direct"] {
+	if direct {
 		outbounds = append([]M{{"protocol": "freedom", "tag": "direct"}}, outbounds...)
 	}
-	if !tags["block"] {
-		// block is often added after direct but before others for safety
-		outbounds = append(outbounds, M{"protocol": "blackhole", "tag": "block"})
+	if block {
+		// Match Xray's default blackhole exactly: immediate, silent, no reply.
+		// Only the generated outbound opts in. User entries go through unchanged.
+		outbounds = append(outbounds, M{
+			"protocol": "freedom", "tag": "block", "xray_schema": "26.12",
+			"settings": M{"firewall": []M{{"action": "block", "delay": 0, "logLevel": "none"}}},
+		})
 	}
 
 	cfg := M{
@@ -97,7 +108,8 @@ func (owner configBuilder) buildWithCustom(kcfg config.KernelConfig, nc *model.N
 
 // outboundConfigToXray converts a structured OutboundConfig (from the panel)
 // into an Xray outbound object. Xray uses a nested layout where protocol-
-// specific fields go inside a "settings" key, and chain proxying uses "proxySettings".
+// specific fields go inside settings. Keep obsolete chain options until the
+// common compatibility check can return their exact source and field.
 func outboundConfigToXray(oc model.OutboundConfig) M {
 	m := M{
 		"protocol": oc.Protocol,
@@ -120,7 +132,7 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 //   - dns: custom replaces auto-generated
 //   - outbounds: custom entries appended
 //   - routing.rules: custom rules prepended (matched first)
-//   - policy, api: custom deep-merges
+//   - policy: protected, api: optional custom configuration
 //   - inbounds: NOT merged (panel-managed, authoritative)
 func mergeCustomXray(cfg M, custom M) {
 	if custom == nil {
@@ -333,26 +345,19 @@ func applyXrayFallbacks(base M, nc *model.NodeSpec) {
 	} // Protocol fallbacks never override the REALITY handshake target.
 }
 
-type ss2022Config struct {
-	method string
-	size   int
-}
-
-var ss2022Methods = map[string]ss2022Config{
-	"2022-blake3-aes-128-gcm":       {"2022-blake3-aes-128-gcm", 16},
-	"2022-blake3-aes-256-gcm":       {"2022-blake3-aes-256-gcm", 32},
-	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
+var ss2022KeySizes = map[string]int{
+	"2022-blake3-aes-128-gcm":       16,
+	"2022-blake3-aes-256-gcm":       32,
+	"2022-blake3-chacha20-poly1305": 32,
 }
 
 func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
-	ss2022, isSS2022 := ss2022Methods[nc.Cipher]
-
 	clients := make([]M, 0, len(users))
 
-	if isSS2022 {
+	if size, ok := ss2022KeySizes[nc.Cipher]; ok {
 		// SS2022: server key at top level, per-user key must be Base64 of fixed-length raw bytes.
 		// Only blake3-aes-* supports multi-user in Xray; chacha20 variant is single-user only.
-		rawBuf := make([]byte, ss2022.size)
+		rawBuf := make([]byte, size)
 		for i := range users {
 			u := &users[i]
 			for j := range rawBuf {
@@ -742,6 +747,13 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 		xrayRules = append(xrayRules, M(cr))
 	}
 
+	return M{
+		"domainStrategy": "AsIs",
+		"rules":          appendDefaultRules(xrayRules, rules),
+	}
+}
+
+func appendDefaultRules(xrayRules []M, rules []model.RouteRule) []M {
 	xrayRules = append(xrayRules, M{
 		"type": "field",
 		"ip": []string{
@@ -764,10 +776,7 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 		xrayRules = append(xrayRules, compilePanelRouteRule(rule)...)
 	}
 
-	return M{
-		"domainStrategy": "AsIs",
-		"rules":          xrayRules,
-	}
+	return xrayRules
 }
 
 func compilePanelRouteRule(rule model.RouteRule) []M {
@@ -949,20 +958,6 @@ func (owner configBuilder) echPEMToBase64(data []byte) string {
 // Preflight utilities without an owning service retain the process logger.
 type configBuilder struct{ logger *nlog.NodeLog }
 
-func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	return (configBuilder{}).buildConfig(kcfg, nc, users, tc)
-}
-
-func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	return (configBuilder{}).buildInbound(nc, users, tc)
-}
-
 func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
 	return (configBuilder{}).buildWithCustom(kcfg, nc, users, tc, custom)
-}
-
-func echPEMToBase64(data []byte) string { return (configBuilder{}).echPEMToBase64(data) }
-
-func extractECHServerKeys(tlsSettings map[string]interface{}) string {
-	return (configBuilder{}).extractECHServerKeys(tlsSettings)
 }

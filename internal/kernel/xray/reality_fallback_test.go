@@ -1,7 +1,6 @@
 package xray
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -24,7 +23,7 @@ import (
 	goreality "github.com/xtls/reality"
 	xnet "github.com/xtls/xray-core/common/net"
 	xcore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/infra/conf/serial"
+
 	xreality "github.com/xtls/xray-core/transport/internet/reality"
 )
 
@@ -114,7 +113,7 @@ func TestStandaloneRealityNativeFallbacksAndAuthorizedProxy(t *testing.T) {
 				settings["servers"] = []M{{"address": "127.0.0.1", "port": port, "password": testUsers[0].UUID}}
 			}
 			raw, _ := json.Marshal(M{"log": M{"loglevel": "error"}, "outbounds": []M{{"protocol": protocol, "settings": settings, "streamSettings": M{"network": "raw", "security": "reality", "realitySettings": M{"serverName": "localhost", "fingerprint": "chrome", "password": base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()), "shortId": "0123456789abcdef"}}}}})
-			pb, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+			pb, err := loadCompatClient(raw)
 			if err != nil {
 				t.Fatal(err)
 			}

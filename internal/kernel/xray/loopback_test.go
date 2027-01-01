@@ -13,10 +13,10 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/xtls/xray-core/common/buf"
 	xn "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/time/rate"
 )
 
@@ -195,12 +195,15 @@ func TestVisionLoopbackMeter(t *testing.T) {
 func TestLoopbackAdmissionLifetime(t *testing.T) {
 	u := testUsers[0]
 	u.DeviceLimit = 0
-	x, port, _ := loopbackFixture(t, 1, u, nil, false)
+	x, _, _ := loopbackFixture(t, 1, u, nil, false)
 	d := x.limitDispatcher
-	spec := &model.NodeSpec{Protocol: "vless", Network: "tcp", ServerPort: port}
-	user, err := toMemoryUser("vless", spec, u)
+	um, err := x.getUserManager()
 	if err != nil {
 		t.Fatal(err)
+	}
+	user := um.GetUser(context.Background(), userEmail(u.ID))
+	if user == nil {
+		t.Fatal("no native account")
 	}
 	dst := xn.TCPDestination(xn.LocalHostIP, 80)
 	// Even when there is no TCP device reference, an authenticated
@@ -218,7 +221,7 @@ func TestLoopbackAdmissionLifetime(t *testing.T) {
 	old, first := admit(base)
 	r, w := pipe.New()
 	defer r.Interrupt()
-	link := &transport.Link{Reader: r, Writer: w}
+	link := &buf.Link{Reader: r, Writer: w}
 	if d.DispatchLoopback(base, dst, link, d.managedTag) == nil || d.DispatchLoopback(old, dst, link, d.managedTag) == nil {
 		t.Fatal("unbound handoff accepted")
 	}
@@ -241,7 +244,14 @@ func TestLoopbackAdmissionLifetime(t *testing.T) {
 	if _, err = x.AddUsers([]model.UserSpec{u}); err != nil {
 		t.Fatal(err)
 	}
-	_, third := admit(old)
+	if _, _, _, _, err := d.identifyAndCheck(old, dst); err == nil {
+		t.Fatal("stale native account survived regrant")
+	}
+	user = um.GetUser(context.Background(), userEmail(u.ID))
+	if user == nil || user == first.user {
+		t.Fatal("missing fresh account on regrant")
+	}
+	_, third := admit(session.ContextWithInbound(old, &session.Inbound{Tag: d.managedTag, User: user}))
 	if third.grant == first.grant || third.grant.lifetime.Err() != nil {
 		t.Fatal("same credentials revived a grant")
 	}

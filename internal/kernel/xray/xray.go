@@ -17,14 +17,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	inboundWorker "github.com/xtls/xray-core/app/proxyman/inbound"
+	authUUID "github.com/google/uuid"
+	"github.com/xtls/xray-core/app/stats"
+	xgeo "github.com/xtls/xray-core/common/geodata"
 	xlog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	xrayProxy "github.com/xtls/xray-core/proxy"
@@ -54,14 +53,18 @@ const (
 // Lifecycle:  Start  →  running  →  Stop / Reload
 //
 // Lock discipline:
-//   - mu is held only for brief field swaps (microseconds).
+//   - mu protects the active instance, its roster and cumulative counters.
 //   - instance.Start() and instance.Close() run OUTSIDE the lock.
-//   - running (atomic) gates fast-path checks in IsRunning / GetConnections.
+//   - IsRunning reads an atomic flag without acquiring mu.
 type Xray struct {
 	appLog      *nlog.NodeLog
 	resourceCtx context.Context
 	cfg         config.KernelConfig
 	lifecycleMu sync.Mutex
+	// One unfinished startup may still own listeners. Only lifecycleMu holders
+	// change this pointer. Closing done publishes the native close result.
+	retiring    *startupCleanup
+	cancelStart context.CancelFunc // protected by mu, callable by Stop before locking lifecycleMu
 	logOwner    logevent.Owner
 	logRuntime  *logevent.Runtime
 	logs        *xlog.Binding
@@ -84,10 +87,8 @@ type Xray struct {
 	cumTraffic      map[int][2]int64
 	speedLimitFunc  func(string) *rate.Limiter
 	userPolicy      atomic.Pointer[kernel.UserPolicy]
-	bandwidthEmails map[string]struct{}
 
 	// running is set after a successful Start and cleared before shutdown.
-	// Atomic so IsRunning / GetConnections never block.
 	running atomic.Bool
 }
 
@@ -101,15 +102,51 @@ func New(cfg config.KernelConfig) *Xray {
 
 // ValidateRoster checks native account syntax before changing a live listener.
 func (x *Xray) ValidateRoster(n *model.NodeSpec, users []model.UserSpec) error {
+	// Some native validators index different textual credentials by the same
+	// effective key. Never let installing one user replace a surviving grant.
+	ids := make(map[int]bool, len(users))
+	credentials := make(map[string]int, len(users))
 	for _, u := range users {
 		if u.UUID == "" {
 			return fmt.Errorf("empty credential for user %d", u.ID)
 		}
-		if n.Protocol == "vmess" || n.Protocol == "vless" {
-			if _, err := uuid.ParseString(u.UUID); err != nil {
+		if ids[u.ID] {
+			return fmt.Errorf("duplicate account ID %d", u.ID)
+		}
+		ids[u.ID] = true
+		identity := u.UUID
+		switch n.Protocol {
+		case "vmess", "vless":
+			id, err := uuid.ParseString(u.UUID)
+			if err != nil {
 				return fmt.Errorf("invalid %s credential for user %d", strings.ToUpper(n.Protocol), u.ID)
 			}
+			if n.Protocol == "vless" {
+				id = vless.ProcessUUID(id)
+			}
+			identity = string(id[:])
+		case "hysteria":
+			if id, err := authUUID.Parse(u.UUID); err == nil {
+				id[6], id[7] = 0, 0 // native route selection is separate from user identity
+				identity = "id:" + string(id[:])
+			} else {
+				identity = "text:" + identity
+			}
+		case "shadowsocks":
+			if size, ok := ss2022KeySizes[n.Cipher]; ok {
+				key := make([]byte, size)
+				copy(key, u.UUID)
+				identity = string(key)
+			}
+		case "trojan":
+			// The full password identifies this account.
+		default:
+			continue
 		}
+		if prior, ok := credentials[identity]; ok {
+			return fmt.Errorf("%s: users %d and %d have the same native credential", n.Protocol, prior, u.ID)
+		}
+		credentials[identity] = u.ID
 	}
 	return nil
 }
@@ -146,6 +183,34 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 }
 
 func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	if x.retiring != nil {
+		select {
+		case <-x.retiring.done:
+			err := x.retiring.err
+			x.retiring = nil
+			if err != nil {
+				return &kernel.ActivationError{Cause: fmt.Errorf("xray: previous close: %w", err)}
+			}
+		default:
+			return &kernel.ActivationError{Cause: errors.New("xray: previous start still exiting"), Pending: x.retiring.done}
+		}
+	}
+	// Only this operation follows the service lifetime. An accepted core owns
+	// its own context, so service cancellation cannot bypass final sampling.
+	op, abort := context.WithCancel(x.resourceCtx)
+	x.mu.Lock()
+	x.cancelStart = abort
+	x.mu.Unlock()
+	defer func() {
+		abort()
+		x.mu.Lock()
+		x.cancelStart = nil
+		x.mu.Unlock()
+	}()
+	return x.activate(op, nodeConfig, users, tls)
+}
+
+func (x *Xray) activate(op context.Context, nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
 	prepareError := func(err error) error {
 		if x.IsRunning() {
@@ -162,12 +227,15 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 		return prepareError(err)
 	}
 	cfg.LogLevel = level
-	pbConfig, err := parseConfig(nlog.WithLogger(x.resourceCtx, x.appLog), cfg, nodeConfig, users, tls, false)
+	plans := make(outboundPlans)
+	prepCtx := nlog.WithLogger(op, x.appLog)
+	built := (configBuilder{x.appLog}).buildConfig(cfg, nodeConfig, users, tls)
+	pbConfig, err := parseBuiltConfig(prepCtx, cfg, nodeConfig, built, false, plans)
 	if err != nil {
 		return prepareError(err)
 	}
 
-	// ── Phase 2: Create instance (global lock for LD capture) ───────────
+	// ── Phase 2: Create private candidate and bind its managed inbound ───────────
 	runtime := logevent.Begin(x.logOwner, "xray", nodeConfig.Protocol, nodeConfig.ServerPort)
 	binding := newLogBinding(runtime)
 	defer func() {
@@ -176,35 +244,26 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 			x.retireLog(binding)
 		}
 	}()
-	xrayCreationMu.Lock()
-	sessions := new(kernel.SessionDrain)
-	ctx := context.WithValue(context.Background(), inboundWorker.SessionTrackerKey{}, sessions.Begin)
-	inst, err := xrayCore.NewWithContext(xlog.WithBinding(nlog.WithLogger(ctx, x.appLog.WithRuntime(runtime)), binding), pbConfig)
-	ld := globalLimitDispatcher.Load()
-	xrayCreationMu.Unlock()
+	if err := op.Err(); err != nil {
+		return prepareError(err)
+	}
+	ctx := nlog.WithLogger(context.Background(), x.appLog.WithRuntime(runtime))
+	ctx = xgeo.WithAssetDirectory(ctx, cfg.GeoDataDir)
+	c, err := newCandidate(plans.withContext(ctx), pbConfig, nodeConfig.Protocol+"-in", binding)
 	if err != nil {
-		return prepareError(fmt.Errorf("create xray: %w", err))
+		return prepareError(err)
 	}
-
-	if current, ok := binding.Current(); !ok || current.Level != nativeSeverity(level) {
-		inst.Close()
-		return prepareError(errors.New("xray log threshold unavailable or inconsistent"))
+	inst, ld := c.inst, c.ld
+	ld.appLog = x.appLog.WithRuntime(runtime)
+	ld.userPolicy = &x.userPolicy
+	if err := c.verify(nodeConfig, users, level, false); err != nil {
+		c.discard()
+		return prepareError(err)
 	}
-	if ld != nil {
-		ld.appLog = x.appLog.WithRuntime(runtime)
-		ld.managedTag = nodeConfig.Protocol + "-in"
-		ld.userPolicy = &x.userPolicy
-		if slices.Contains([]string{"vless", "vmess", "trojan", "shadowsocks", "hysteria"}, nodeConfig.Protocol) {
-			um, err := instanceUserManager(inst, ld.managedTag)
-			if err != nil {
-				inst.Close()
-				return prepareError(fmt.Errorf("read initial inbound accounts: %w", err))
-			}
-			ld.accounts = make(map[string]protocol.Account, len(users))
-			ld.publishAccounts(um.GetUsers(context.Background()))
-		}
+	if err := op.Err(); err != nil {
+		c.discard()
+		return prepareError(err)
 	}
-
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
 	x.mu.Lock()
 	old := x.instance
@@ -212,29 +271,51 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	previousNode, previousUsers, previousTLS := x.nodeConfig, x.users, x.tls
 	x.mu.Unlock()
 	x.stopLocked()
-	x.installBandwidth(inst, users, lookup)
-	if err := startWithTimeout(inst, startTimeout); err != nil {
-		inst.Close()
-		if old != nil && !x.nativeUsersDirty {
-			allowed := model.IntersectUsers(previousUsers, users)
-			if len(allowed) == 0 {
-				return err
-			}
-			if restoreErr := x.startLocked(previousNode, allowed, previousTLS); restoreErr != nil {
-				return fmt.Errorf("restart failed: %v; restore previous config: %w", err, restoreErr)
-			}
-			return &kernel.RestoredError{Cause: err, Users: allowed}
-		}
+	ld.installBandwidth(users, lookup)
+	ld.installLimits(users)
+	err = x.startCandidate(op, c, startTimeout)
+	if x.retiring != nil {
 		return err
 	}
-
-	// ── Phase 4: Swap old → new (brief kernel lock) ─────────────────────
+	if err == nil {
+		err = c.verify(nodeConfig, users, level, true)
+	}
+	// Stop and publication are ordered by mu. The native IsRunning flag alone
+	// is not a commitment: the last component may still be starting.
 	x.mu.Lock()
+	if err == nil {
+		err = op.Err()
+	}
+	if err != nil {
+		x.mu.Unlock()
+		if closeErr := c.discard(); closeErr != nil {
+			return &kernel.ActivationError{Cause: errors.Join(err, closeErr)}
+		}
+		if op.Err() != nil {
+			return &kernel.ActivationError{Cause: op.Err()}
+		}
+		if old == nil {
+			return err
+		}
+		allowed := model.IntersectUsers(previousUsers, users)
+		if x.nativeUsersDirty || len(allowed) == 0 {
+			return &kernel.ActivationError{Cause: err}
+		}
+		if restoreErr := x.activate(op, previousNode, allowed, previousTLS); restoreErr != nil {
+			var aborted *kernel.ActivationError
+			if errors.As(restoreErr, &aborted) {
+				return fmt.Errorf("restart failed: %v; restore: %w", err, restoreErr)
+			}
+			return &kernel.ActivationError{Cause: fmt.Errorf("restart failed: %v; restore previous config: %w", err, restoreErr)}
+		}
+		return &kernel.RestoredError{Cause: err, Users: allowed}
+	}
+	// ── Phase 4: Publish the verified candidate ──────────────────────
 	x.instance = inst
 	x.logRuntime = runtime
 	x.logs = binding
 	binding = nil
-	x.sessions = sessions
+	x.sessions = c.sessions
 	x.limitDispatcher = ld
 	x.users = slices.Clone(users)
 	x.nodeConfig = nodeConfig
@@ -244,9 +325,8 @@ func (x *Xray) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	x.lastKernelHash = rebuildHash(nodeConfig, users)
 	x.nativeUsersDirty = false
 	x.running.Store(true)
+	ld.pending.Store(false)
 	x.mu.Unlock()
-
-	x.updateDispatcherLimits(users)
 
 	runtime.Phase("active")
 	nlog.Use(x.appLog).Info("xray started",
@@ -289,8 +369,14 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	return x.startLocked(nodeConfig, users, tls)
 }
 
-// Stop closes the instance synchronously so no listener outlives its service.
+// Stop interrupts an in-progress start before serializing with it. An
+// unpublished, blocked component is owned by its single cleanup goroutine.
 func (x *Xray) Stop() {
+	x.mu.Lock()
+	if x.cancelStart != nil {
+		x.cancelStart()
+	}
+	x.mu.Unlock()
 	x.lifecycleMu.Lock()
 	defer x.finishLifecycle()
 	x.stopLocked()
@@ -307,11 +393,16 @@ func (x *Xray) stopLocked() {
 		return
 	}
 	x.logRuntime.Phase("retiring")
+	if ld != nil {
+		if err := ld.Close(); err != nil {
+			nlog.Use(x.appLog).Warn("xray: incomplete multiplex retirement", "error", err)
+		}
+	}
 	if !sessions.CloseAndWait() {
 		nlog.Use(x.appLog).Warn("xray: session drain timed out; reporting available counters")
 	}
 	x.mu.Lock()
-	_, _ = x.aggregateStats()
+	x.consumeStatsLocked()
 	x.sessions = nil
 	x.instance = nil
 	x.retireLog(x.logs)
@@ -319,10 +410,8 @@ func (x *Xray) stopLocked() {
 	x.limitDispatcher = nil
 	x.mu.Unlock()
 
-	if inst != nil {
-		if err := inst.Close(); err != nil {
-			nlog.Use(x.appLog).Warn("xray: close instance", "error", err)
-		}
+	if err := inst.Close(); err != nil {
+		nlog.Use(x.appLog).Warn("xray: close instance", "error", err)
 	}
 	x.logRuntime.Phase("stopped")
 	x.logRuntime = nil
@@ -339,10 +428,8 @@ func tlsEqual(a, b kernel.TLSCert) bool {
 
 // ─── Observability ──────────────────────────────────────────────────────────
 
-// GetUserTraffic returns per-user cumulative traffic from xray's built-in
-// stats pipeline and connection state from the admission dispatcher when
-// available. The dispatcher intentionally no longer wraps transport links,
-// so traffic accounting must come from xray-core itself.
+// GetUserTraffic snapshots native byte counters and dispatcher connection state.
+// Link wrappers handle admission, rate limits and lifetime, not byte accounting.
 func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
 	x.mu.Lock()
 	if !x.running.Load() || x.instance == nil {
@@ -351,11 +438,8 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 		return traffic, nil, 0, nil
 	}
 	ld := x.limitDispatcher
-	traffic, err = x.aggregateStats()
+	traffic = maps.Clone(x.consumeStatsLocked())
 	x.mu.Unlock()
-	if err != nil {
-		return nil, nil, 0, err
-	}
 
 	if ld != nil {
 		aliveIPs, connCount = ld.GetConnectionState()
@@ -374,9 +458,7 @@ func (x *Xray) CloseUserConnections(_ context.Context, _ string) error {
 	return nil
 }
 
-// SetSpeedLimitFunc wires xray's patched bandwidth feature to the shared
-// per-user limiter callback used by the service layer. Unlike the old no-op
-// behavior, xray now consumes this callback to support dynamic speed updates.
+// SetSpeedLimitFunc binds the live dispatcher to node-wide limiters.
 func (x *Xray) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
@@ -494,6 +576,11 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		}
 		actualRemoved++
 	}
+	if len(errs) == 0 {
+		if err := x.limitDispatcher.checkNativeGrants(um.GetUsers(ctx), nil, len(kept)); err != nil {
+			return actualRemoved, x.incompleteUserUpdate(err)
+		}
+	}
 	if len(errs) > 0 {
 		return actualRemoved, x.incompleteUserUpdate(fmt.Errorf("xray remove users failed: %s", strings.Join(errs, "; ")))
 	}
@@ -539,6 +626,12 @@ func (x *Xray) updateUsersLocked(users []model.UserSpec) (added, removed int, er
 	added, removed = len(toAdd), len(toRemove)
 
 	if added == 0 && removed == 0 {
+		// The previous full roster was unique. A longer zero-diff roster can
+		// only contain duplicates, not another valid limits-only update.
+		if len(users) != len(x.users) {
+			x.mu.Unlock()
+			return 0, 0, x.incompleteUserUpdate(errors.New("xray: duplicate account in unchanged roster"))
+		}
 		// Only limits changed — update dispatcher without restart.
 		x.users = slices.Clone(users)
 		x.mu.Unlock()
@@ -564,6 +657,9 @@ func (x *Xray) updateUsersLocked(users []model.UserSpec) (added, removed int, er
 	nc := x.nodeConfig
 	x.mu.Unlock()
 
+	if err := x.ValidateRoster(nc, users); err != nil {
+		return 0, 0, x.incompleteUserUpdate(errors.Join(err, x.retireAccounts(toRemove)))
+	}
 	prepared := make([]*protocol.MemoryUser, 0, len(toAdd))
 	for _, u := range toAdd {
 		account, err := toMemoryUser(proto, nc, u)
@@ -572,7 +668,12 @@ func (x *Xray) updateUsersLocked(users []model.UserSpec) (added, removed int, er
 		}
 		prepared = append(prepared, account)
 	}
-	if err = x.replaceAccounts(um, toRemove, prepared); err != nil {
+	if len(prepared) > 0 {
+		if err = validateLevels(x.instance, prepared); err != nil {
+			return 0, 0, x.incompleteUserUpdate(errors.Join(err, x.retireAccounts(toRemove)))
+		}
+	}
+	if err = x.replaceAccounts(um, toRemove, prepared, users); err != nil {
 		return 0, 0, x.incompleteUserUpdate(err)
 	}
 
@@ -580,9 +681,6 @@ func (x *Xray) updateUsersLocked(users []model.UserSpec) (added, removed int, er
 	x.users = slices.Clone(users)
 	x.lastKernelHash = rebuildHash(x.nodeConfig, users)
 	x.mu.Unlock()
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
-
 	nlog.Use(x.appLog).Info("xray: users updated via UserManager", "added", added, "removed", removed, "total", len(users))
 	return
 }
@@ -608,7 +706,7 @@ func (x *Xray) incompleteUserUpdate(err error) error {
 
 // replaceAccounts is called with lifecycleMu held. Only publish the new
 // credentials after every requested native mutation has succeeded.
-func (x *Xray) replaceAccounts(um xrayProxy.UserManager, toRemove []model.UserSpec, prepared []*protocol.MemoryUser) error {
+func (x *Xray) replaceAccounts(um xrayProxy.UserManager, toRemove []model.UserSpec, prepared []*protocol.MemoryUser, next []model.UserSpec) error {
 	if err := x.retireAccounts(toRemove); err != nil {
 		return fmt.Errorf("retire users: %w", err)
 	}
@@ -630,7 +728,45 @@ func (x *Xray) replaceAccounts(um xrayProxy.UserManager, toRemove []model.UserSp
 			return fmt.Errorf("install %s: %w", account.Email, err)
 		}
 	}
+	actual := um.GetUsers(ctx)
+	if err := x.limitDispatcher.checkNativeGrants(actual, prepared, len(next)); err != nil {
+		return err
+	}
+	// A just-added credential must never see an absent limit or the former
+	// credential's more permissive bucket between AddUser and publication.
+	x.updateBandwidthLimits(next)
+	x.updateDispatcherLimits(next)
 	x.limitDispatcher.publishAccounts(prepared)
+	return nil
+}
+
+func (d *LimitDispatcher) checkNativeGrants(actual, prepared []*protocol.MemoryUser, want int) error {
+	if len(actual) != want {
+		return errors.New("xray: incomplete native account update")
+	}
+	seen := make(map[string]protocol.Account, len(actual))
+	for _, a := range actual {
+		if a == nil || a.Account == nil || seen[a.Email] != nil {
+			return errors.New("xray: invalid native account update")
+		}
+		seen[a.Email] = a.Account
+	}
+	for _, a := range prepared {
+		if !sameGrant(seen[a.Email], a.Account) {
+			return errors.New("xray: new native account missing")
+		}
+		delete(seen, a.Email)
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(seen) != len(d.accounts) {
+		return errors.New("xray: inconsistent surviving accounts")
+	}
+	for email, a := range d.accounts {
+		if !sameGrant(seen[email], a) {
+			return errors.New("xray: surviving account replaced")
+		}
+	}
 	return nil
 }
 
@@ -658,31 +794,49 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 }
 
 func instanceUserManager(inst *xrayCore.Instance, tag string) (xrayProxy.UserManager, error) {
-	im := inst.GetFeature(inbound.ManagerType())
-	if im == nil {
-		return nil, fmt.Errorf("inbound manager not available")
+	if inst == nil || inst.Inbound == nil {
+		return nil, errors.New("inbound manager not available")
 	}
-	inboundMgr, ok := im.(inbound.Manager)
-	if !ok {
-		return nil, fmt.Errorf("inbound manager type assertion failed")
-	}
-
-	handler, err := inboundMgr.GetHandler(context.Background(), tag)
+	handler, err := inst.Inbound.GetHandler(context.Background(), tag)
 	if err != nil {
 		return nil, fmt.Errorf("get handler %q: %w", tag, err)
 	}
-
-	gi, ok := handler.(xrayProxy.GetInbound)
-	if !ok {
-		return nil, fmt.Errorf("handler does not implement GetInbound")
-	}
-
-	um, ok := gi.GetInbound().(xrayProxy.UserManager)
+	um, ok := handler.Proxy.(xrayProxy.UserManager)
 	if !ok {
 		return nil, fmt.Errorf("inbound %q does not support UserManager", tag)
 	}
 
 	return um, nil
+}
+
+// Validate the effective per-level policy and the actual native roster.
+// A disabled stats component still has a non-nil instance in this Xray version.
+func validateNativeAccounts(inst *xrayCore.Instance, n *model.NodeSpec, users []model.UserSpec, roster []*protocol.MemoryUser) error {
+	if inst.Stats == nil || inst.Policy == nil || len(users) != len(roster) {
+		return errors.New("xray: missing counters or incomplete roster")
+	}
+	if err := validateLevels(inst, roster); err != nil {
+		return err
+	}
+	expected := make(map[string]*protocol.MemoryUser, len(users))
+	for _, u := range users {
+		account, err := toMemoryUser(n.Protocol, n, u)
+		if err != nil {
+			return err
+		}
+		expected[account.Email] = account
+	}
+	for _, u := range roster {
+		if u == nil || u.Account == nil {
+			return errors.New("xray: empty native user")
+		}
+		want := expected[u.Email]
+		if want == nil || want.Level != u.Level || !want.Account.Equals(u.Account) {
+			return errors.New("xray: native account mismatch")
+		}
+		delete(expected, u.Email)
+	}
+	return nil
 }
 
 // toMemoryUser converts a model.UserSpec into an xray protocol.MemoryUser for the
@@ -732,12 +886,8 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 		}
 
 	case "shadowsocks":
-		if strings.HasPrefix(nc.Cipher, "2022-blake3-") {
-			// 2022-blake3 multi-user mode
-			if u.UUID == "" {
-				return nil, fmt.Errorf("empty SS2022 user key")
-			}
-			key := make([]byte, ss2022Methods[nc.Cipher].size)
+		if size, ok := ss2022KeySizes[nc.Cipher]; ok {
+			key := make([]byte, size)
 			copy(key, u.UUID)
 			mu.Account = &ss2022.MemoryAccount{Key: key}
 		} else {
@@ -768,8 +918,6 @@ func parseCipherType(cipher string) shadowsocks.CipherType {
 		return shadowsocks.CipherType_CHACHA20_POLY1305
 	case "xchacha20-ietf-poly1305", "xchacha20-poly1305", "aead_xchacha20_poly1305":
 		return shadowsocks.CipherType_XCHACHA20_POLY1305
-	case "none", "plain":
-		return shadowsocks.CipherType_UNKNOWN
 	default:
 		return shadowsocks.CipherType_UNKNOWN
 	}
@@ -812,7 +960,7 @@ func PreflightConfig(cfg config.KernelConfig, spec *model.NodeSpec, users []mode
 var parseMu sync.Mutex
 
 func parseConfig(ctx context.Context, cfg config.KernelConfig, spec *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, preview bool) (*xrayCore.Config, error) {
-	return parseBuiltConfig(ctx, cfg, spec, (configBuilder{nlog.FromContext(ctx)}).buildConfig(cfg, spec, users, tls), preview)
+	return parseBuiltConfig(ctx, cfg, spec, (configBuilder{nlog.FromContext(ctx)}).buildConfig(cfg, spec, users, tls), preview, nil)
 }
 
 // CheckCustomConfig validates the native merged configuration without starting
@@ -820,7 +968,7 @@ func parseConfig(ctx context.Context, cfg config.KernelConfig, spec *model.NodeS
 func CheckCustomConfig(cfg config.KernelConfig, custom M) error {
 	spec := &model.NodeSpec{Protocol: "socks", ServerPort: 1}
 	built := buildWithCustom(cfg, spec, nil, kernel.TLSCert{}, custom)
-	_, err := parseBuiltConfig(context.Background(), cfg, spec, built, true)
+	_, err := parseBuiltConfig(context.Background(), cfg, spec, built, true, nil)
 	return err
 }
 
@@ -833,11 +981,21 @@ func (x *Xray) ValidateWaiting(n *model.NodeSpec) error {
 	}
 	built := (configBuilder{x.appLog}).buildWithCustom(x.cfg, n, nil, kernel.TLSCert{}, custom)
 	delete(built, "inbounds")
-	_, err = parseBuiltConfig(context.Background(), x.cfg, n, built, true)
+	_, err = parseBuiltConfig(context.Background(), x.cfg, n, built, true, nil)
 	return err
 }
 
-func parseBuiltConfig(ctx context.Context, cfg config.KernelConfig, spec *model.NodeSpec, built M, preview bool) (*xrayCore.Config, error) {
+func parseBuiltConfig(ctx context.Context, cfg config.KernelConfig, spec *model.NodeSpec, built M, preview bool, plans outboundPlans) (*xrayCore.Config, error) {
+	if err := checkDownloadMask(spec, "networkSettings"); err != nil {
+		return nil, err
+	}
+	if err := normalizeRoutes(cfg, spec, built); err != nil {
+		return nil, err
+	}
+	edits, err := normalizeOutbounds(cfg, spec, built)
+	if err != nil {
+		return nil, err
+	}
 	routing, _ := built["routing"].(M)
 	rules, _ := routing["rules"].([]M)
 	var needIP, needSite bool
@@ -859,7 +1017,6 @@ func parseBuiltConfig(ctx context.Context, cfg config.KernelConfig, spec *model.
 		}
 	}
 	var data []byte
-	var err error
 	if _, hasInbound := built["inbounds"]; preview && !hasInbound {
 		data, err = json.Marshal(built)
 	} else {
@@ -873,14 +1030,15 @@ func parseBuiltConfig(ctx context.Context, cfg config.KernelConfig, spec *model.
 	}
 	parseMu.Lock()
 	defer parseMu.Unlock()
-	if needIP || needSite {
+	// Native Build validates referenced codes before a core context exists.
+	// Scope this temporary parser setting to the locked section only. Runtime
+	// matchers and reloads instead use their own asset root.
+	if cfg.GeoDataDir != "" {
 		const assetEnv = "XRAY_LOCATION_ASSET"
-		if preview {
-			if previous, ok := os.LookupEnv(assetEnv); ok {
-				defer os.Setenv(assetEnv, previous)
-			} else {
-				defer os.Unsetenv(assetEnv)
-			}
+		if previous, ok := os.LookupEnv(assetEnv); ok {
+			defer os.Setenv(assetEnv, previous)
+		} else {
+			defer os.Unsetenv(assetEnv)
 		}
 		if err := os.Setenv(assetEnv, cfg.GeoDataDir); err != nil {
 			return nil, err
@@ -888,14 +1046,15 @@ func parseBuiltConfig(ctx context.Context, cfg config.KernelConfig, spec *model.
 	}
 	parsed, err := serial.LoadJSONConfig(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("parse xray config: %w", err)
+		if specific := nativeOutboundError(built, edits); specific != nil {
+			return nil, specific
+		}
+		return nil, fmt.Errorf("%w: %w", kernel.ErrInvalidXrayConfig, err)
+	}
+	if err := applyOutboundEdits(edits, parsed, plans); err != nil {
+		return nil, err
 	}
 	return parsed, nil
-}
-
-// marshalConfig builds the xray JSON config and returns the raw bytes.
-func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) ([]byte, error) {
-	return marshalBuiltConfig(buildConfig(cfg, nc, users, tls), nc)
 }
 
 func marshalBuiltConfig(cfgMap M, nc *model.NodeSpec) ([]byte, error) {
@@ -909,144 +1068,107 @@ func marshalBuiltConfig(cfgMap M, nc *model.NodeSpec) ([]byte, error) {
 	return data, nil
 }
 
-// startWithTimeout runs instance.Start() with a bounded deadline.
-func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
-	done := make(chan error, 1)
-	go func() { done <- inst.Start() }()
+// Only the abandoned generation can publish its close result.
+type startupCleanup struct {
+	done chan struct{}
+	err  error
+}
 
+// Never Close synchronously on timeout: native Start holds the status lock.
+// Cancellation prevents late admission even while a component is unwinding.
+// Only this goroutine disposes the candidate after ownership is transferred.
+func (x *Xray) startCandidate(op context.Context, c *candidate, timeout time.Duration) error {
+	result := make(chan error, 1)
+	if err := op.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	go func() { result <- c.inst.Start() }()
+	var cause error
 	select {
-	case err := <-done:
+	case err := <-result:
 		if err != nil {
 			return fmt.Errorf("start xray: %w", err)
 		}
 		return nil
-	case <-time.After(timeout):
-		go inst.Close()
-		return fmt.Errorf("start xray: timeout after %v", timeout)
+	case <-op.Done():
+		cause = op.Err()
+	case <-timer.C:
+		cause = fmt.Errorf("start xray: timeout after %v: %w", timeout, context.DeadlineExceeded)
 	}
+	c.cancel()
+	pending := &startupCleanup{done: make(chan struct{})}
+	x.retiring = pending
+	logger := nlog.Use(x.appLog)
+	logger.Warn("xray: startup aborted, waiting for native cleanup", "error", cause)
+	go func() {
+		<-result
+		pending.err = c.discard()
+		close(pending.done)
+		if pending.err != nil {
+			logger.Warn("xray: aborted startup cleanup failed", "error", pending.err)
+		} else {
+			logger.Info("xray: aborted startup cleanup complete")
+		}
+	}()
+	return &kernel.ActivationError{Cause: cause, Pending: pending.done}
 }
 
-// aggregateStats is a fallback path that reads xray's built-in stats counters
-// when LimitDispatcher is not available. Returns per-user cumulative traffic.
-// Must be called with x.mu held.
-func (x *Xray) aggregateStats() (map[int][2]int64, error) {
-	sm := x.instance.GetFeature(stats.ManagerType())
-	if sm == nil {
-		return nil, nil
+// consumeStatsLocked drains each native delta once, including users removed
+// before the final sample. The returned map belongs to x and requires x.mu.
+func (x *Xray) consumeStatsLocked() map[int][2]int64 {
+	mgr := x.instance.Stats
+	if mgr == nil {
+		return nil
 	}
-	if mgr, ok := sm.(interface {
-		VisitCounters(func(string, stats.Counter) bool)
-	}); ok {
-		mgr.VisitCounters(func(name string, counter stats.Counter) bool {
-			email, direction, ok := strings.Cut(name, ">>>traffic>>>")
-			const prefix = "user>>>user@"
-			if !ok || !strings.HasPrefix(email, prefix) {
-				return true
-			}
-			id, err := strconv.Atoi(email[len(prefix):])
-			if err != nil || id <= 0 {
-				return true
-			}
-			cum := x.cumTraffic[id]
-			switch direction {
-			case "uplink":
-				cum[0] += counter.Set(0)
-			case "downlink":
-				cum[1] += counter.Set(0)
-			default:
-				return true
-			}
-			if cum != [2]int64{} {
-				x.cumTraffic[id] = cum
-			}
+	mgr.VisitCounters(func(name string, counter stats.Counter) bool {
+		email, direction, ok := strings.Cut(name, ">>>traffic>>>")
+		const prefix = "user>>>user@"
+		if !ok || !strings.HasPrefix(email, prefix) {
 			return true
-		})
-		return maps.Clone(x.cumTraffic), nil
-	}
-	mgr, ok := sm.(stats.Manager)
-	if !ok {
-		return nil, nil
-	}
-
-	for _, u := range x.users {
-		email := userEmail(u.ID)
-
-		var dUp, dDown int64
-		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>uplink", email)); c != nil {
-			dUp = c.Set(0)
 		}
-		if c := mgr.GetCounter(fmt.Sprintf("user>>>%s>>>traffic>>>downlink", email)); c != nil {
-			dDown = c.Set(0)
+		id, err := strconv.Atoi(email[len(prefix):])
+		if err != nil || id <= 0 {
+			return true
 		}
-
-		if dUp > 0 || dDown > 0 {
-			cum := x.cumTraffic[u.ID]
-			cum[0] += dUp
-			cum[1] += dDown
-			x.cumTraffic[u.ID] = cum
+		cum := x.cumTraffic[id]
+		switch direction {
+		case "uplink":
+			cum[0] += counter.Set(0)
+		case "downlink":
+			cum[1] += counter.Set(0)
+		default:
+			return true
 		}
-
-	}
-	return maps.Clone(x.cumTraffic), nil
+		if cum != [2]int64{} {
+			x.cumTraffic[id] = cum
+		}
+		return true
+	})
+	return x.cumTraffic
 }
 
-// updateBandwidthLimits configures the patched xray-core bandwidth feature
-// with per-user speed limits in bytes per second.
 func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 	x.mu.Lock()
-	inst := x.instance
-	fn := x.speedLimitFunc
+	ld, fn := x.limitDispatcher, x.speedLimitFunc
 	if users == nil {
 		users = x.users
 	}
 	x.mu.Unlock()
-	x.installBandwidth(inst, users, fn)
+	ld.installBandwidth(users, fn)
 }
 
-func (x *Xray) installBandwidth(inst *xrayCore.Instance, users []model.UserSpec, fn func(string) *rate.Limiter) {
-	if inst == nil {
-		return
-	}
-	feat := inst.GetFeature(featurebandwidth.ManagerType())
-	if feat == nil {
-		return
-	}
-	bm, ok := feat.(featurebandwidth.Manager)
-	if !ok {
-		return
-	}
-	// Preserve mappings for unchanged users throughout the update. Resetting
-	// the entire manager briefly removes their caps on otherwise idle reloads.
-	next := make(map[string]struct{}, len(users))
-	for _, u := range users {
-		email := userEmail(u.ID)
-		next[email] = struct{}{}
-		if fn != nil {
-			bm.SetUserLimiter(email, fn(u.UUID))
-			continue
-		}
-		bps := int64(u.SpeedLimit) * 1_000_000 / 8
-		bm.SetUserLimit(email, bps)
-	}
-	for email := range x.bandwidthEmails {
-		if _, ok := next[email]; !ok {
-			bm.SetUserLimiter(email, nil)
-		}
-	}
-	x.bandwidthEmails = next
-}
-
-// updateDispatcherLimits configures the LimitDispatcher with per-user
-// device-limit admission metadata only. Speed limits are enforced by the
-// patched xray-core bandwidth feature.
 func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 	x.mu.Lock()
 	ld := x.limitDispatcher
 	x.mu.Unlock()
-	if ld == nil {
-		return
+	if ld != nil {
+		ld.installLimits(users)
 	}
+}
 
+func (ld *LimitDispatcher) installLimits(users []model.UserSpec) {
 	emailToUID := make(map[string]int, len(users)*2)
 	deviceLimits := make(map[string]int)
 
@@ -1060,13 +1182,8 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 		}
 	}
 
-	ld.UpdateLimits(emailToUID, deviceLimits, nil)
+	ld.UpdateLimits(emailToUID, deviceLimits)
 }
-
-// xrayCreationMu serialises xrayCore.New() + globalLimitDispatcher capture
-// so that concurrent Xray instances in multi-node mode each capture their
-// own LimitDispatcher.
-var xrayCreationMu sync.Mutex
 
 // SetLogger binds application events before the component starts.
 func (x *Xray) SetLogger(logger *nlog.NodeLog) {

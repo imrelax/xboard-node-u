@@ -14,26 +14,27 @@ import (
 	"golang.org/x/term"
 )
 
-const logKeys = "[A] 全部来源  [K] 内核  [N] node-u  [B] 返回  [Q] 退出"
-
 type logMenu struct {
-	client logClient
-	input  <-chan byte
-	out    io.Writer
-	narrow bool
-	err    error
+	client    logClient
+	input     <-chan byte
+	out       io.Writer
+	narrow    bool
+	lang      logLanguage
+	selection logText
+	err       error
 }
 
 func (cl logClient) menu(ctx context.Context, in, out *os.File) (result error) {
+	m := logMenu{client: cl, out: out, lang: logMenuLanguage(os.Getenv("XBCTL_LANG"))}
 	fd := int(in.Fd())
 	width, _, _ := term.GetSize(int(out.Fd()))
 	before, err := term.MakeRaw(fd)
 	if err != nil {
-		return &logError{1, "无法进入交互终端。"}
+		return errors.New(msgEnterTTY[m.lang])
 	}
 	defer func() {
 		if term.Restore(fd, before) != nil && result == nil {
-			result = &logError{1, "终端已断开，无法恢复终端设置。"}
+			result = errors.New(msgRestoreTTY[m.lang])
 		}
 	}()
 	ctx, cancel := context.WithCancel(ctx)
@@ -45,10 +46,10 @@ func (cl logClient) menu(ctx context.Context, in, out *os.File) (result error) {
 		readLogKeys(ctx, in, keys)
 	}()
 	defer func() { cancel(); <-done }()
-	m := logMenu{client: cl, input: keys, out: out, narrow: width > 0 && width < 90}
+	m.input, m.narrow = keys, width > 0 && width < 90
 	m.list(ctx, false)
 	if m.err != nil {
-		return &logError{1, "终端输出失败。"}
+		return errors.New(msgWriteTTY[m.lang])
 	}
 	return nil
 }
@@ -61,25 +62,47 @@ func (m *logMenu) print(text string) {
 }
 func (m *logMenu) say(text string) { m.print(text + "\n") }
 func (m *logMenu) warn(err error) {
-	if e := queryError(err); e != nil && e.Error() != "" {
-		m.say(e.Error())
+	if msg := queryErrorText(err); !msg.empty() {
+		m.say(msg[m.lang])
 	}
 }
 
-func logAlias(row logRow) string {
-	if len(row.InstanceRef) >= 13 {
-		return row.InstanceRef[:13]
-	}
-	return "未确认配置 " + strconv.Itoa(row.placeholder)
-}
-func (m *logMenu) draw(l logList) {
-	if l.history {
-		m.say("\n历史绑定 · 只读 · " + strconv.Itoa(len(l.rows)) + " 项")
+func (m *logMenu) toggleLanguage() {
+	if m.lang == logZH {
+		m.lang = logEN
 	} else {
-		m.say(fmt.Sprintf("\n本机受管部署   %d 个实例   %d 个节点", l.instances, l.nodes))
+		m.lang = logZH
 	}
+}
+
+func (m *logMenu) keys(left, right logText) {
+	sep := "  "
+	if m.narrow {
+		sep = "\n"
+	}
+	m.say(left[m.lang] + sep + right[m.lang])
+}
+
+func logAlias(row logRow) logText {
+	if len(row.InstanceRef) >= 13 {
+		return logLiteral(row.InstanceRef[:13])
+	}
+	return msgUnverified.format(row.placeholder)
+}
+
+func (m *logMenu) row(left, right string) {
+	if m.narrow {
+		m.say(left)
+		m.say("    " + right)
+	} else {
+		m.say(left + "  " + right)
+	}
+}
+
+func (m *logMenu) draw(l logList) {
+	m.say("\n" + l.heading()[m.lang])
 	for _, msg := range l.messages {
-		m.say(msg)
+		m.say(msg[m.lang])
 	}
 	var current, recorded bool
 	refs := map[string]string{}
@@ -90,7 +113,7 @@ func (m *logMenu) draw(l logList) {
 		} else if row.hasParams() {
 			current = true
 		}
-		name := logAlias(row)
+		name := logAlias(row)[m.lang]
 		if prev, found := refs[name]; found && prev != row.InstanceRef {
 			clashes[name] = true
 		}
@@ -98,18 +121,18 @@ func (m *logMenu) draw(l logList) {
 	}
 	mixed := recorded && current && !l.history
 	if mixed {
-		m.say("* 表示最后记录的参数，可能已变更。")
+		m.say(msgMixedParams[m.lang])
 	} else if recorded && !l.history {
-		m.say("协议、端口和内核为最后记录，可能已变更。")
+		m.say(msgOldParams[m.lang])
 	}
 	if len(l.rows) == 0 {
 		if l.history {
-			m.say("没有可读的历史绑定。")
+			m.say(msgNoHistory[m.lang])
 		} else {
-			m.say("没有可确认的节点。")
+			m.say(msgNoNodes[m.lang])
 		}
 	} else {
-		m.say("编号  实例  模式  节点 ID  协议 / 端口  内核  状态")
+		m.row(msgIdentityCols[m.lang], msgStatusCols[m.lang])
 	}
 	for i, row := range l.rows {
 		e := row.Entry
@@ -117,30 +140,25 @@ func (m *logMenu) draw(l logList) {
 		if mixed && row.historicalParams {
 			mark = "*"
 		}
-		left := fmt.Sprintf("[%d]%s %s  %s  %s", i+1, mark, logAlias(row), logMode(e.Identity), logTarget(e.Identity))
-		status := logState(e)
+		left := fmt.Sprintf("[%d]%s %s  %s  %s", i+1, mark, logAlias(row)[m.lang], logMode(e.Identity)[m.lang], logTarget(e.Identity)[m.lang])
+		status := logState(e)[m.lang]
 		if row.placeholder > 0 && row.Scope == "instance" {
-			status = "尚未确认子节点"
+			status = msgPendingNodes[m.lang]
 		}
-		right := logEndpoint(e) + "  " + logKernel(e.Kernel) + "  " + status
-		if m.narrow {
-			m.say(left)
-			m.say("    " + right)
-		} else {
-			m.say(left + "  " + right)
-		}
-		if l.history || (m.narrow || clashes[logAlias(row)]) && row.BindingID != "" {
+		right := logEndpoint(e)[m.lang] + "  " + logKernel(e.Kernel)[m.lang] + "  " + status
+		m.row(left, right)
+		if l.history || (m.narrow || clashes[logAlias(row)[m.lang]]) && row.BindingID != "" {
 			m.say(row.InstanceRef)
 			m.say(row.BindingID)
 		}
 		if l.history {
-			m.say("最后事件 " + logTime(row.Updated))
+			m.say(msgLastEvent.format(logTime(row.Updated))[m.lang])
 		}
 	}
 	if l.history {
-		m.say("[B] 返回  [R] 刷新  [Q] 退出")
+		m.keys(msgBack, msgNavKeys)
 	} else {
-		m.say("[0] 全部日志  [G] 进程日志  [H] 历史绑定  [R] 刷新  [Q] 退出")
+		m.keys(msgListKeys, msgNavKeys)
 	}
 }
 
@@ -156,7 +174,7 @@ func upperKey(c byte) byte {
 func (m *logMenu) choose(ctx context.Context, history bool) (key byte, n int) {
 	var digits []byte
 	invalid := false
-	m.print("输入编号 > ")
+	m.print(msgPrompt[m.lang])
 	defer m.say("")
 	for m.err == nil {
 		select {
@@ -172,7 +190,7 @@ func (m *logMenu) choose(ctx context.Context, history bool) (key byte, n int) {
 			}
 			if len(digits) == 0 && !invalid {
 				switch c {
-				case 'Q', 'R', 'B':
+				case 'Q', 'R', 'B', 'L':
 					return c, 0
 				case 'G', 'H':
 					if !history {
@@ -217,12 +235,6 @@ func (m *logMenu) load(ctx context.Context, history bool) logList {
 	}
 	return l
 }
-func queryErrorText(err error) string {
-	if e := queryError(err); e != nil {
-		return e.Error()
-	}
-	return ""
-}
 
 // A false return goes up one level. A true return exits the entire UI.
 func (m *logMenu) list(ctx context.Context, history bool) bool {
@@ -239,6 +251,11 @@ func (m *logMenu) list(ctx context.Context, history bool) bool {
 			}
 			m.draw(l)
 			continue
+		case 'L':
+			// Do not refresh or renumber this snapshot when changing language.
+			m.toggleLanguage()
+			m.draw(l)
+			continue
 		case 'R':
 			l = m.load(ctx, history)
 			m.draw(l)
@@ -251,21 +268,23 @@ func (m *logMenu) list(ctx context.Context, history bool) bool {
 			m.draw(l)
 			continue
 		case '?':
-			m.say("请输入有效的列表编号。")
+			m.say(msgBadChoice[m.lang])
 			continue
 		}
 		if i > len(l.rows) || i == 0 && history {
-			m.say("编号超出当前列表范围。")
+			m.say(msgOutOfRange[m.lang])
 			continue
 		}
 		latest := m.load(ctx, history)
 		v := logView{lines: 100, follow: latest.active}
 		if key == 'G' {
 			v.Process = true
-			m.say("进程公共和未归属日志")
+			m.selection = msgProcessLog
+			m.say(m.selection[m.lang])
 		} else if i == 0 {
 			v.All = true
-			m.say("全部日志 · 每条均标明归属")
+			m.selection = msgAllLogs
+			m.say(m.selection[m.lang])
 		} else {
 			row, err := l.selectRow(i, latest)
 			if err != nil {
@@ -293,44 +312,56 @@ func (m *logMenu) list(ctx context.Context, history bool) bool {
 
 func (m *logMenu) title(row logRow) {
 	e := row.Entry
-	m.say(logAlias(row) + " · " + logMode(e.Identity) + " · " + logTarget(e.Identity) + " · " + logState(e))
+	m.selection = logLiteral("%s · %s · %s").format(logAlias(row), logMode(e.Identity), logTarget(e.Identity))
+	m.say(m.selection[m.lang] + " · " + logState(e)[m.lang])
 	m.say(e.InstanceRef)
 	m.say(e.BindingID)
 	level := e.Level
 	if level == "" {
-		level = "未知"
+		level = msgUnknown[m.lang]
 	}
-	params := logEndpoint(e) + " · " + logKernel(e.Kernel) + " · 内核阈值 " + level
+	params := logEndpoint(e)[m.lang] + " · " + logKernel(e.Kernel)[m.lang] + " · " + msgThreshold[m.lang] + " " + level
 	if e.Status == "historical" {
-		m.say("历史记录参数 · " + params)
-		m.say("最后事件 " + logTime(e.Updated))
+		m.say(msgArchived[m.lang] + " · " + params)
+		m.say(msgLastEvent.format(logTime(e.Updated))[m.lang])
 		return
 	}
 	if row.historicalParams {
-		params = "最后记录参数 · " + params
+		params = msgRecorded[m.lang] + " · " + params
 	}
 	m.say(params)
 	if e.Status != "running" {
-		m.say("记录更新时间 " + logTime(e.Updated))
+		m.say(msgUpdated.format(logTime(e.Updated))[m.lang])
 	}
 	if row.historicalParams {
-		m.say("当前运行参数无法核实，可能已变更。")
+		m.say(msgUnverifiedParams[m.lang])
 	}
 	if e.Candidate != nil && e.Candidate.Phase == "starting" {
-		m.say("候选内核验证中。")
+		m.say(msgCandidate[m.lang])
+	}
+}
+
+func logSource(source string) logText {
+	switch source {
+	case "kernel":
+		return msgKernel
+	case "node-u":
+		return logLiteral("node-u")
+	default:
+		return msgAllSources
 	}
 }
 
 type logPage struct {
-	text string
-	end  bool
-	err  error
+	notice logText
+	event  logstore.Event
+	end    bool
+	err    error
 }
 
 func (m *logMenu) detail(ctx context.Context, v logView) bool {
 	for m.err == nil && ctx.Err() == nil {
-		source := map[string]string{"": "全部来源", "kernel": "内核", "node-u": "node-u"}[v.Source]
-		m.say(fmt.Sprintf("── 重绘起点 · %s · 最近 100 条匹配记录 ──", source))
+		m.say(fmt.Sprintf(msgReplay[m.lang], logSource(v.Source)[m.lang]))
 		key := m.page(ctx, v)
 		switch key {
 		case 'A':
@@ -378,22 +409,15 @@ func (m *logMenu) page(ctx context.Context, v logView) byte {
 				return nil
 			}
 		}
-		var date logPageDate
-		withOwner := v.All || v.Instance != ""
-		out := logOutput{menu: true, notice: func(t string) error { return push(logPage{text: t}) },
-			line: func(e logstore.Event) error {
-				if !withOwner {
-					if h := date.header(e.Time.Local()); h != "" {
-						if err := push(logPage{text: h}); err != nil {
-							return err
-						}
-					}
-				}
-				return push(logPage{text: logLine(e, withOwner)})
-			}}
+		out := logOutput{menu: true,
+			notice: func(t logText) error { return push(logPage{notice: t}) },
+			line:   func(e logstore.Event) error { return push(logPage{event: e}) },
+		}
 		err := m.client.query(ctx, v, &out)
 		_ = push(logPage{end: true, err: err})
 	}()
+	var date logPageDate
+	withOwner := v.All || v.Instance != ""
 	for m.err == nil {
 		select {
 		case <-ctx.Done():
@@ -407,23 +431,41 @@ func (m *logMenu) page(ctx context.Context, v logView) byte {
 				return 'B'
 			case 'Q', 'A', 'K', 'N':
 				return c
+			case 'L':
+				// Keep the worker, cursor, binding, filter and date header intact.
+				m.toggleLanguage()
+				m.say(m.selection[m.lang])
+				m.say(fmt.Sprintf(msgSource[m.lang], logSource(v.Source)[m.lang]))
+				m.keys(msgFilterKeys, msgDetailKeys)
 			case '\n', '\r':
 			default:
-				m.say(logKeys)
+				m.keys(msgFilterKeys, msgDetailKeys)
 			}
 		case p := <-pages:
 			if p.end {
 				if p.err != nil {
 					m.warn(p.err)
 					if errors.Is(p.err, logstore.ErrUnavailable) {
-						m.say(logRawHelp)
+						m.say(msgRawHelp[m.lang])
 					}
 				} else if !v.follow {
-					m.say("只读回放结束，返回列表。")
+					m.say(msgReplayEnd[m.lang])
 				}
 				return 'B'
 			}
-			m.say(p.text)
+			if !p.notice.empty() {
+				m.say(p.notice[m.lang])
+				if p.notice == msgFollowing {
+					m.keys(msgFilterKeys, msgDetailKeys)
+				}
+				continue
+			}
+			if !withOwner {
+				if header := date.header(p.event.Time.Local()); header != "" {
+					m.say(header)
+				}
+			}
+			m.say(logLine(p.event, withOwner, m.lang))
 		}
 	}
 	return 'Q'

@@ -1,5 +1,7 @@
 # HY2 带宽策略与 Masquerade
 
+使用 Xray 时，旧客户端的通用 Mux 与 HY2 传输自身的多路复用分别处理。升级后按实际客户端开关验证 TCP 和 UDP，带宽与端口跳跃设置仍沿用原配置。详见[迁移说明](UPGRADE-XRAY-26.12.md)。
+
 v2.3.0 新增 [HY2 端口跳跃与自动转发](HY2-PORT-HOPPING.md)。
 
 本功能在 v2.2.0 引入。配合 xboard-u v2.2.0 使用，支持机器模式、面板单节点模式及独立模式；不改变 Hysteria 1。

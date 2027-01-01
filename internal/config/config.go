@@ -836,11 +836,8 @@ func normalizeBaseURL(raw string) (string, string, error) {
 		return raw, raw, nil
 	}
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return "", "", fmt.Errorf("invalid panel.url %q: %w", raw, err)
-	}
-	if u.Scheme == "" || u.Host == "" {
-		return "", "", fmt.Errorf("invalid panel.url %q", raw)
+	if err != nil || !ValidPanelURL(u) {
+		return "", "", fmt.Errorf("invalid panel.url")
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	u.Host = strings.ToLower(u.Host)
@@ -879,7 +876,23 @@ func normalizeBaseURL(raw string) (string, string, error) {
 	return normalized, slug, nil
 }
 
+// ValidPanelURL allows the configured HTTP(S) origin and an optional base
+// path. Credentials belong in the token field, never the panel address.
+func ValidPanelURL(u *url.URL) bool {
+	return u != nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" &&
+		u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
+}
+
 func (c *Config) validate() error {
+	if !c.IsStandalone() {
+		if c.Panel.URL == "" {
+			return fmt.Errorf("panel.url is required")
+		}
+		u, err := url.Parse(c.Panel.URL)
+		if err != nil || !ValidPanelURL(u) || strings.Contains(c.Panel.URL, "#") {
+			return fmt.Errorf("invalid panel.url: use the HTTP(S) base path without credentials, query or fragment")
+		}
+	}
 	level, err := LocalLogLevel(c.Kernel.LogLevel)
 	if err != nil {
 		return err
@@ -906,9 +919,6 @@ func (c *Config) validate() error {
 			return err
 		}
 	} else if c.IsMachineMode() {
-		if c.Panel.URL == "" {
-			return fmt.Errorf("panel.url is required")
-		}
 		if c.Machine.Token == "" {
 			return fmt.Errorf("machine.token is required")
 		}
@@ -916,9 +926,6 @@ func (c *Config) validate() error {
 			return fmt.Errorf("machine mode and nodes: are mutually exclusive")
 		}
 	} else {
-		if c.Panel.URL == "" {
-			return fmt.Errorf("panel.url is required")
-		}
 		if c.Panel.Token == "" {
 			return fmt.Errorf("panel.token is required")
 		}

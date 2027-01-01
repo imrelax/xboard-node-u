@@ -6,4 +6,4 @@ case "$(head -n 1 "$2")" in
   *) echo "Expected xboard-node $1" >&2; exit 1 ;;
 esac
 grep -Fxq 'sing-box 1.14.11-xboard.1 (Xboard compatibility patch)' "$2"
-grep -Fxq 'Xray 26.11.9 (Xboard compatibility patch)' "$2"
+grep -Fxq 'Xray 26.12.31 (Xboard compatibility patch)' "$2"

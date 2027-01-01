@@ -19,7 +19,7 @@ import (
 func TestMachineMuxRetiresOnEndpointChangeAndRevocation(t *testing.T) {
 	var path atomic.Value
 	path.Store("/a")
-	var reject atomic.Bool
+	var reject, announce atomic.Bool
 	type socket struct {
 		path string
 		c    *websocket.Conn
@@ -35,8 +35,11 @@ func TestMachineMuxRetiresOnEndpointChangeAndRevocation(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"nodes":[]}`)
 		case "/api/v2/server/handshake":
-			fmt.Fprintf(w, `{"websocket":{"enabled":true,"ws_url":"ws://%s%s"}}`, r.Host, path.Load())
+			fmt.Fprintf(w, `{"capabilities":{"node_header_auth_v1":%t},"websocket":{"enabled":true,"ws_url":"ws://%s%s"}}`, announce.Load(), r.Host, path.Load())
 		default:
+			if r.URL.Query().Has("token") == announce.Load() || (r.Header.Get("Authorization") != "") != announce.Load() {
+				t.Error("incorrect credential source on WS takeover")
+			}
 			up := websocket.Upgrader{}
 			c, e := up.Upgrade(w, r, nil)
 			if e != nil {
@@ -101,6 +104,18 @@ func TestMachineMuxRetiresOnEndpointChangeAndRevocation(t *testing.T) {
 	o.rediscover(ctx)
 	waitOpen("/a")
 	waitConnected()
+	announce.Store(true)
+	o.nextWSAttempt = time.Time{}
+	o.rediscover(ctx)
+	waitClose("/a")
+	waitOpen("/a")
+	waitConnected()
+	installed := o.ws.Load()
+	o.nextWSAttempt = time.Time{}
+	o.rediscover(ctx)
+	if installed != o.ws.Load() {
+		t.Fatal("repeated discovery replaced compatible WS")
+	}
 	path.Store("/b")
 	o.nextWSAttempt = time.Time{}
 	o.rediscover(ctx)

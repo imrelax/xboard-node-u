@@ -14,6 +14,14 @@ import (
 	"github.com/cedar2025/xboard-node/internal/logstore"
 )
 
+func logTestMessages(messages []logText, lang logLanguage, sep string) string {
+	var lines []string
+	for _, message := range messages {
+		lines = append(lines, message[lang])
+	}
+	return strings.Join(lines, sep)
+}
+
 func TestNodeLogManualOffAfterBudgetDecision(t *testing.T) {
 	for _, tc := range []struct{ reason, notice string }{
 		{"history_write_paused", "为保护已有历史"},
@@ -59,7 +67,7 @@ func TestNodeLogManualOffAfterBudgetDecision(t *testing.T) {
 					(!before.Enabled || before.History.Written > 0) && m.Stats().Pending() == 0
 			})
 			receipt := string(read())
-			if msg := strings.Join(q.cl.inventory().messages, " "); !strings.Contains(msg, tc.notice) {
+			if msg := logTestMessages(q.cl.inventory().messages, logZH, " "); !strings.Contains(msg, tc.notice) {
 				t.Fatal(msg)
 			}
 			// Configuration verification can fail while the original process
@@ -69,7 +77,7 @@ func TestNodeLogManualOffAfterBudgetDecision(t *testing.T) {
 			d.configOK, d.receiptOK = false, false
 			q.cl.observe = func() logDeployment { return d }
 			list := q.cl.inventory()
-			warning := strings.Join(list.messages, " ")
+			warning := logTestMessages(list.messages, logZH, " ")
 			if list.active || !strings.Contains(warning, tc.notice) || !strings.Contains(warning, "1 MiB × 2 段") || strings.Contains(warning, "上次运行") {
 				t.Fatal("S04", warning)
 			}
@@ -90,7 +98,7 @@ func TestNodeLogManualOffAfterBudgetDecision(t *testing.T) {
 				return e == nil && !c.Enabled && c.Updated.After(before.Updated)
 			})
 			// Readers without a fresh copy of the YAML must also see the change.
-			off := strings.Join(q.cl.inventory().messages, " ")
+			off := logTestMessages(q.cl.inventory().messages, logZH, " ")
 			out, msg := q.run(t, 3, "--all", "--output", "jsonl", "-n", "0", "-f")
 			if out != "" || string(read()) != receipt {
 				t.Fatal("stdout or budget receipt changed")
@@ -119,20 +127,20 @@ func TestNodeLogHistoryStopNotice(t *testing.T) {
 	// Old catalogs have no disabled_by_config. Respect a live budget
 	// decision even if the current YAML has changed or was rejected.
 	c := logstore.Catalog{Process: logstore.ProcessAt(os.Getpid()), Budget: logstore.HistoryBudget{Reason: "history_write_paused"}}
-	if msg := d.historyState(c).notice(""); !strings.Contains(msg, "已暂停写入") {
+	if msg := d.historyState(c).notice(logText{})[logZH]; !strings.Contains(msg, "已暂停写入") {
 		t.Fatal(msg)
 	}
 	c.Stopped = true
-	if msg := d.historyState(c).notice(""); !strings.Contains(msg, "配置已关闭历史写入") {
+	if msg := d.historyState(c).notice(logText{})[logZH]; !strings.Contains(msg, "配置已关闭历史写入") {
 		t.Fatal(msg)
 	}
 	d.configOK = false
-	if msg := d.historyState(c).notice(""); !strings.Contains(msg, "上次运行") || !strings.Contains(msg, "暂停") || strings.Contains(msg, "调大容量") {
+	if msg := d.historyState(c).notice(logText{})[logZH]; !strings.Contains(msg, "上次运行") || !strings.Contains(msg, "暂停") || strings.Contains(msg, "调大容量") {
 		t.Fatal(msg)
 	}
 	c.Stopped = false
 	c.Budget.Reason = "unknown-fixture"
-	if msg := d.historyState(c).notice(""); strings.Contains(msg, c.Budget.Reason) || !strings.Contains(msg, "停写") {
+	if msg := d.historyState(c).notice(logText{})[logZH]; strings.Contains(msg, c.Budget.Reason) || !strings.Contains(msg, "停写") {
 		t.Fatal(msg)
 	}
 }
@@ -140,7 +148,7 @@ func TestNodeLogHistoryStopNotice(t *testing.T) {
 func TestNodeLogHistoryIdentity(t *testing.T) {
 	c := logstore.Catalog{Process: logstore.ProcessAt(os.Getpid()), Budget: logstore.HistoryBudget{Reason: "history_write_paused"}}
 	d := logDeployment{managed: true, state: "active", pid: c.Process.PID}
-	if s := d.historyState(c); !s.current || !strings.Contains(s.stop, "调大容量") {
+	if s := d.historyState(c); !s.current || !strings.Contains(s.stop[logZH], "调大容量") {
 		t.Fatal("unreadable configuration hid a live pause", s)
 	}
 	// A mismatched manager PID, a reused PID or a different boot must
@@ -150,12 +158,12 @@ func TestNodeLogHistoryIdentity(t *testing.T) {
 	reused.Process.Started += "0"
 	reboot.Process.Boot += "-different"
 	for _, s := range []logHistoryState{other.historyState(c), d.historyState(reused), d.historyState(reboot)} {
-		if s.current || s.source == "" || !strings.Contains(s.stop, "暂停") || strings.Contains(s.stop, "调大容量") {
+		if s.current || s.source[logZH] == "" || !strings.Contains(s.stop[logZH], "暂停") || strings.Contains(s.stop[logZH], "调大容量") {
 			t.Fatal("unverified writer", s)
 		}
 	}
 	c.Stopped, c.DisabledByConfig = true, true
-	if msg := d.historyState(c).notice(""); !strings.Contains(msg, "当时") || !strings.Contains(msg, "无法确认") || strings.Contains(msg, "暂停") {
+	if msg := d.historyState(c).notice(logText{})[logZH]; !strings.Contains(msg, "当时") || !strings.Contains(msg, "无法确认") || strings.Contains(msg, "暂停") {
 		t.Fatal("stale manual off", msg)
 	}
 }
@@ -193,10 +201,10 @@ func TestNodeLogPreviousBudget(t *testing.T) {
 				q.cl.observe = func() logDeployment { return deploy }
 				list := q.cl.inventory()
 				out, msg := q.run(t, 3, "--all", "-n", "0", "-f", "--output", "jsonl")
-				if out != "" || list.active || !strings.Contains(strings.Join(list.messages, "\n"), msg) {
+				if out != "" || list.active || !strings.Contains(logTestMessages(list.messages, logZH, "\n"), msg) {
 					t.Errorf("menu=%q follow=%q", list.messages, msg)
 				}
-				for _, v := range []string{msg, strings.Join(list.messages, "\n")} {
+				for _, v := range []string{msg, logTestMessages(list.messages, logZH, "\n")} {
 					if !strings.Contains(v, "上次运行") || !strings.Contains(v, tc.want) || strings.Contains(v, "调大容量") || strings.Contains(v, "仍使用") || strings.Contains(v, "1 MiB") {
 						t.Errorf("S03/S04 managed=%t: stale advice %q", deploy.managed, v)
 					}
@@ -231,7 +239,7 @@ func TestNodeLogRetainedWindow(t *testing.T) {
 	checkLog(t, err)
 	defer r.Close()
 	untilLog(t, func() bool { c, e := r.Catalog(); return e == nil && c.RetentionDays == 1 })
-	want := logTime(now.Add(-10 * time.Hour))
+	want := logTime(now.Add(-10 * time.Hour))[logZH]
 	check := func(limit, n int) {
 		t.Helper()
 		var notes []string
@@ -239,7 +247,7 @@ func TestNodeLogRetainedWindow(t *testing.T) {
 		v := logView{Selector: logstore.Selector{Node: 23, Source: "node-u"}, lines: limit}
 		o := &logOutput{
 			menu:   true,
-			notice: func(v string) error { notes = append(notes, v); return nil },
+			notice: func(v logText) error { notes = append(notes, v[logZH]); return nil },
 			line:   func(logstore.Event) error { count++; return nil },
 		}
 		checkLog(t, q.cl.query(t.Context(), v, o))

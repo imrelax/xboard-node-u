@@ -33,7 +33,7 @@ jobs:
           sh -n install-alpine.sh
       - name: Test interactive installer
         run: python3 scripts/test-installer.py
-      - name: Run tests with race detector
+      - name: Run Xray patch, node and sing-box tests with race detection
         run: make test
 
   build:

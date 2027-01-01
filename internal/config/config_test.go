@@ -656,3 +656,27 @@ func TestStandaloneMultiInstanceIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestPanelURLValidationBeforeStartingNamedInstances(t *testing.T) {
+	for _, identity := range []string{"  node_id: 1\n  token: fixture", "machine:\n  machine_id: 1\n  token: fixture"} {
+		for _, base := range []string{
+			"https://example.test/portal/",
+			"https://example.test?token=test-secret",
+			"https://operator:test-secret@example.test",
+			"https://example.test/#test-secret",
+			"http://%xx/test-secret",
+		} {
+			path := writeTemp(t, fmt.Sprintf("id: custom\npanel:\n  url: %q\n%s\n", base, identity))
+			_, err := Load(path)
+			if !strings.Contains(base, "secret") {
+				if err != nil {
+					t.Fatalf("panel base path rejected: %v", err)
+				}
+				continue
+			}
+			if err == nil || !strings.Contains(err.Error(), "panel.url") || strings.Contains(err.Error(), "secret") {
+				t.Fatal("unsafe panel address was accepted or included in diagnostics")
+			}
+		}
+	}
+}

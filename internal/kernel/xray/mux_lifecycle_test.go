@@ -1,12 +1,13 @@
 package xray
 
 import (
+	"context"
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/common/mux"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/pipe"
+	mux "github.com/xtls/xray-core/proxy/vless/multiplex"
 )
 
 func TestMuxClientShutdownUnblocksOutboundReader(t *testing.T) {
@@ -14,10 +15,7 @@ func TestMuxClientShutdownUnblocksOutboundReader(t *testing.T) {
 	uplink, upstream := pipe.New()
 	defer downstream.Interrupt()
 	defer upstream.Interrupt()
-	worker, err := mux.NewClientWorker(transport.Link{Reader: downlink, Writer: upstream}, mux.ClientStrategy{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	worker := mux.NewClientWorker(context.Background(), buf.Link{Reader: downlink, Writer: upstream}, mux.ClientStrategy{})
 	closed := make(chan error, 1)
 	go func() {
 		_, err := uplink.ReadMultiBuffer()

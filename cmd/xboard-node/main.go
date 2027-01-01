@@ -378,7 +378,7 @@ func serve(initialRoot *config.RootConfig, configPath string) int {
 			go func() {
 				defer wg.Done()
 				if instanceCfg.IsMachineMode() {
-					logger.Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
+					logger.Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID)
 					orch := machine.New(instanceCfg)
 					orch.SetLogScope(scope)
 					orch.SetStartup(check)
@@ -392,7 +392,7 @@ func serve(initialRoot *config.RootConfig, configPath string) int {
 					return
 				}
 				nodes := instanceCfg.ExpandNodes()
-				logger.Info("starting node instance", "instance", instanceCfg.InstanceID, "nodes", len(nodes), "panel_url", instanceCfg.Panel.URL)
+				logger.Info("starting node instance", "instance", instanceCfg.InstanceID, "nodes", len(nodes))
 				var instanceWG sync.WaitGroup
 				for idx, nodeCfg := range nodes {
 					nodeCfg := nodeCfg

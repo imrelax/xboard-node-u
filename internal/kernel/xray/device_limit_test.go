@@ -9,16 +9,16 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 type failingDeviceRoute struct{ routing.Dispatcher }
 
-func (failingDeviceRoute) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (failingDeviceRoute) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	return nil, errors.New("downstream unavailable")
 }
 
@@ -51,7 +51,7 @@ func TestDeviceLimitDispatch(t *testing.T) {
 			d := newTestDispatcher()
 			d.innerDisp = failingDeviceRoute{}
 			d.managedTag = "in"
-			d.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+			d.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1})
 			events := 0
 			p := &kernel.UserPolicy{OnDeviceLimitRejected: func() { events++ }}
 			if tc.name != "unpublished" {
@@ -93,7 +93,7 @@ func TestDeviceLimitDispatch(t *testing.T) {
 			ctx := session.ContextWithInbound(t.Context(), si)
 			var err error
 			if tc.name == "link" {
-				err = d.DispatchLink(ctx, dest, &transport.Link{})
+				err = d.DispatchLink(ctx, dest, &buf.Link{})
 			} else {
 				_, err = d.Dispatch(ctx, dest)
 			}

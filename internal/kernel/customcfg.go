@@ -9,10 +9,8 @@ import (
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
-// LoadCustomConfig reads a custom config file (JSON or YAML) and returns it
-// as a generic map. Returns nil if path is empty or file does not exist.
-func LoadCustomConfig(path string) (map[string]any, error) { return LoadCustomConfigFor(path, nil) }
-
+// LoadCustomConfigFor loads an optional JSON or YAML file, logging a missing
+// configured path through its owner. A missing file yields an empty result.
 func LoadCustomConfigFor(path string, logger *nlog.NodeLog) (map[string]any, error) {
 	if path == "" {
 		return nil, nil

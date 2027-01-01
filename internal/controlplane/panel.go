@@ -158,6 +158,7 @@ func (p *PanelControlPlane) Metrics() APIMetrics {
 
 func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{}, events chan<- Event, statuses *StatusMailbox, wsURL string) PushClient {
 	cfg := panel.WSClientConfig{
+		HeaderAuth:       p.client.HeaderAuth(),
 		StatusInterval:   time.Duration(p.wsCfg.StatusInterval) * time.Second,
 		HandshakeTimeout: time.Duration(p.wsCfg.HandshakeTimeout) * time.Second,
 		BackoffInitial:   time.Duration(p.wsCfg.BackoffInitial) * time.Second,
@@ -222,6 +223,7 @@ func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, err
 }
 
 func (p *panelPushClient) Endpoint() string { return p.endpoint }
+func (p *panelPushClient) HeaderAuth() bool { return p.inner.HeaderAuth() }
 
 func (p *panelPushClient) Run(ctx context.Context) { p.inner.Run(ctx) }
 func (p *panelPushClient) IsConnected() bool       { return p.inner.IsConnected() }

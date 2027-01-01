@@ -117,7 +117,7 @@ func TestNodeLogMachineBindingTimeout(t *testing.T) {
 	q.await(t, 3)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	o := logOutput{json: true, notice: func(s string) error { t.Fatal(s); return nil }, line: func(e logstore.Event) error { t.Fatal("unauthorized suffix", e.Seq); return nil }}
+	o := logOutput{json: true, notice: func(s logText) error { t.Fatal(s); return nil }, line: func(e logstore.Event) error { t.Fatal("unauthorized suffix", e.Seq); return nil }}
 	start := time.Now()
 	err := q.cl.follow(ctx, r, f, c, cur, &o)
 	elapsed := time.Since(start)
@@ -140,7 +140,7 @@ func TestNodeLogMachineGapAndRemoval(t *testing.T) {
 	}
 	checkLog(t, os.Rename(files[0], files[0]+".retired"))
 	var warnings []string
-	o := logOutput{json: true, notice: func(s string) error { warnings = append(warnings, s); return nil }, line: func(e logstore.Event) error { t.Fatal("read past unbind"); return nil }}
+	o := logOutput{json: true, notice: func(s logText) error { warnings = append(warnings, s[logZH]); return nil }, line: func(e logstore.Event) error { t.Fatal("read past unbind"); return nil }}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	code, msg := logExit(queryError(o.end(q.cl.follow(ctx, r, f, c, cur, &o))))
@@ -148,7 +148,7 @@ func TestNodeLogMachineGapAndRemoval(t *testing.T) {
 		t.Fatal(code, msg, warnings)
 	}
 	for _, rc := range []int{1, 4} {
-		if n, _ := logExit(o.end(&logError{rc, "hard failure"})); n != rc {
+		if n, _ := logExit(o.end(&logError{rc, logLiteral("hard failure")})); n != rc {
 			t.Fatal("lost output or permission failure")
 		}
 	}

@@ -78,7 +78,7 @@ func TestGetConfig_Success(t *testing.T) {
 		})
 	})
 	defer ts.Close()
-
+	client.rememberHeaderAuth(nil) // an older panel omitted the capability
 	cfg, err := client.GetConfig()
 	if err != nil {
 		t.Fatalf("GetConfig: %v", err)

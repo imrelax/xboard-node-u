@@ -25,9 +25,10 @@ func (s *StringOrArray) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("StringOrArray: expected string or []string, got %s", string(data))
 }
 
-// Capabilities lists explicitly negotiated billing features.
+// Capabilities lists independently negotiated panel features.
 type Capabilities struct {
-	TrafficBatchV1 *bool `json:"traffic_batch_v1"`
+	TrafficBatchV1   *bool `json:"traffic_batch_v1"`
+	NodeHeaderAuthV1 *bool `json:"node_header_auth_v1,omitempty"`
 }
 
 // HandshakeResponse is the response from POST /api/v2/server/handshake.
@@ -38,15 +39,29 @@ type HandshakeResponse struct {
 }
 
 func (h *HandshakeResponse) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return fmt.Errorf("invalid handshake")
+	}
 	type Alias HandshakeResponse
 	aux := &struct {
-		Settings json.RawMessage `json:"settings"`
+		Settings     json.RawMessage `json:"settings"`
+		Capabilities json.RawMessage `json:"capabilities"`
 		*Alias
 	}{
 		Alias: (*Alias)(h),
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
+	}
+	// A malformed declaration (including null) is not evidence of an old panel.
+	if len(aux.Capabilities) > 0 {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(aux.Capabilities, &fields); err != nil || fields == nil || string(fields["node_header_auth_v1"]) == "null" {
+			return fmt.Errorf("invalid handshake capabilities")
+		}
+		if err := json.Unmarshal(aux.Capabilities, &h.Capabilities); err != nil {
+			return err
+		}
 	}
 	// If settings is an empty array [], skip unmarshaling it into the struct
 	if len(aux.Settings) > 0 && string(aux.Settings) != "[]" {

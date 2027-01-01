@@ -13,13 +13,13 @@
   {
     "Name": "xray-core",
     "Repository": "https://github.com/XTLS/Xray-core.git",
-    "Tag": "v26.11.9",
-    "Revision": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
-    "Patch": "xray-core-26.11.9.patch",
+    "Tag": "v26.12.31",
+    "Revision": "b1ed35bdafa1625a8764fe8df95009fc66df0841",
+    "Patch": "xray-core-26.12.31.patch",
     "Module": "github.com/xtls/xray-core",
-    "Version": "v1.260327.1-0.20261109052709-676eaf66f8f0",
-    "PatchSHA256": "b1433bb3d1c3436132a32d6e6cb53b1b38643e2fa48bb7f4a99573a05a92b6db",
-    "TreeSHA256": "d783b1630939937e9df1226302e45a40e0cd10d488e2ab89e809b49b24268a52"
+    "Version": "v1.260327.1-0.20261231044821-b1ed35bdafa1",
+    "PatchSHA256": "1d3819bf84ded9f42e9e22fd3be3844bd67053b78f1f4207aec4807b0e1b8789",
+    "TreeSHA256": "f6573edbe39249d9fddf4445761345e3828ab687b5f3c1486222c8db217c5498"
   },
   {
     "Name": "sing-vmess",

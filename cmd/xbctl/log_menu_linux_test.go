@@ -97,7 +97,7 @@ func TestNodeLogMenuColdHistory(t *testing.T) {
 	q.owners[4].Status("discovering")
 	untilLog(t, func() bool {
 		return slices.ContainsFunc(q.cl.inventory().rows, func(r logRow) bool {
-			return r.Scope == "instance" && r.Status == "discovering" && logState(r.Entry) == "尚无已确认子节点"
+			return r.Scope == "instance" && r.Status == "discovering" && logState(r.Entry)[logZH] == "尚无已确认子节点"
 		})
 	})
 }
@@ -153,7 +153,7 @@ func TestNodeLogMenuParamSources(t *testing.T) {
 	}
 	old := title(mixed.rows[j])
 	if !strings.Contains(old, "最后记录参数 · VLESS / 8443 · Xray · 内核阈值 warn") ||
-		!strings.Contains(old, "记录更新时间 "+logTime(mixed.rows[j].Updated)) || strings.Count(old, "可能已变更") != 1 {
+		!strings.Contains(old, "记录更新时间 "+logTime(mixed.rows[j].Updated)[logZH]) || strings.Count(old, "可能已变更") != 1 {
 		t.Errorf("S02 detail: %s", old)
 	}
 	live := title(mixed.rows[i])
@@ -192,7 +192,7 @@ func TestNodeLogMenuParamSources(t *testing.T) {
 	}
 	page, detail := draw(h, false), title(h.rows[0])
 	if !strings.Contains(page, "历史绑定 · 只读") || !strings.Contains(detail, "历史记录参数 · VLESS / 10983") ||
-		!strings.Contains(detail, "最后事件 "+logTime(h.rows[0].Updated)) ||
+		!strings.Contains(detail, "最后事件 "+logTime(h.rows[0].Updated)[logZH]) ||
 		strings.Contains(page+detail, "可能已变更") || strings.Contains(page, "]*") || strings.Contains(detail, "记录更新时间") {
 		t.Errorf("S02 archive: %s %s", page, detail)
 	}
@@ -213,35 +213,12 @@ func TestNodeLogMenuParamSources(t *testing.T) {
 	}
 }
 
-func TestNodeLogMenuTerminal(t *testing.T) {
-	q := logSetup(t)
-	for i := 0; i < 125; i++ {
-		for _, k := range []int{0, 1, 2} {
-			for _, src := range []string{"node-u", "kernel"} {
-				q.mark(t, k, src, "error", fmt.Sprintf("marker-%d-%s-%03d", k, src, i))
-			}
-		}
-	}
-	q.mark(t, 3, "node-u", "info", "local-only")
-	q.mark(t, -1, "node-u", "warn", "process-only")
-	q.mark(t, 4, "node-u", "warn", "parent-only")
-	q.await(t, 753)
-	m := q.cl.inventory()
-	if len(m.rows) != 4 {
-		t.Fatal("missing rows")
-	}
-	num := func(i int) string {
-		idx := slices.IndexFunc(m.rows, func(r logRow) bool { return r.BindingID == q.owners[i].Identity().BindingID })
-		if idx < 0 {
-			t.Fatal("missing binding")
-		}
-		return fmt.Sprintf("%d\r", idx+1)
-	}
+func openLogTerminal(t *testing.T, cl logClient, cols uint16) (func(string), func(string) string, func()) {
+	t.Helper()
 	master, slave, err := pty.Open()
 	checkLog(t, err)
-	defer master.Close()
-	defer slave.Close()
-	checkLog(t, pty.Setsize(slave, &pty.Winsize{Rows: 25, Cols: 40}))
+	t.Cleanup(func() { slave.Close(); master.Close() })
+	checkLog(t, pty.Setsize(slave, &pty.Winsize{Rows: 25, Cols: cols}))
 	state := func() unix.Termios {
 		attr, e := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
 		checkLog(t, e)
@@ -250,8 +227,8 @@ func TestNodeLogMenuTerminal(t *testing.T) {
 	start := state()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- q.cl.menu(ctx, slave, slave) }()
-	defer cancel()
+	go func() { done <- cl.menu(ctx, slave, slave) }()
+	t.Cleanup(cancel)
 	send := func(s string) { t.Helper(); _, err := master.WriteString(s); checkLog(t, err) }
 	read := func(marker string) string {
 		t.Helper()
@@ -280,6 +257,47 @@ func TestNodeLogMenuTerminal(t *testing.T) {
 		}
 		return text
 	}
+	finish := func() {
+		t.Helper()
+		select {
+		case e := <-done:
+			checkLog(t, e)
+		case <-time.After(3 * time.Second):
+			t.Fatal("menu did not exit")
+		}
+		if state() != start {
+			t.Fatal("terminal mode was not restored")
+		}
+	}
+	return send, read, finish
+}
+
+func TestNodeLogMenuTerminal(t *testing.T) {
+	t.Setenv("XBCTL_LANG", "")
+	q := logSetup(t)
+	for i := 0; i < 125; i++ {
+		for _, k := range []int{0, 1, 2} {
+			for _, src := range []string{"node-u", "kernel"} {
+				q.mark(t, k, src, "error", fmt.Sprintf("marker-%d-%s-%03d", k, src, i))
+			}
+		}
+	}
+	q.mark(t, 3, "node-u", "info", "local-only")
+	q.mark(t, -1, "node-u", "warn", "process-only")
+	q.mark(t, 4, "node-u", "warn", "parent-only")
+	q.await(t, 753)
+	m := q.cl.inventory()
+	if len(m.rows) != 4 {
+		t.Fatal("missing rows")
+	}
+	num := func(i int) string {
+		idx := slices.IndexFunc(m.rows, func(r logRow) bool { return r.BindingID == q.owners[i].Identity().BindingID })
+		if idx < 0 {
+			t.Fatal("missing binding")
+		}
+		return fmt.Sprintf("%d\r", idx+1)
+	}
+	send, read, finish := openLogTerminal(t, q.cl, 40)
 	const prompt = "输入编号 > "
 	screen := read(prompt)
 	for _, s := range []string{"3 个实例   4 个节点", "运行中", "已停止", "本地", "机器 8", "Xray", "sing-box", q.owners[0].Identity().BindingID, q.owners[2].Identity().InstanceRef} {
@@ -379,15 +397,7 @@ func TestNodeLogMenuTerminal(t *testing.T) {
 	}
 	t.Log("S02/S07 40x25 marked row selected by number, marker cleared after recovery")
 	send("\x03")
-	select {
-	case e := <-done:
-		checkLog(t, e)
-	case <-time.After(3 * time.Second):
-		t.Fatal("menu did not exit")
-	}
-	if state() != start {
-		t.Fatal("terminal mode was not restored")
-	}
+	finish()
 	t.Log("F4-01/02/03/04/05 PTY=40x25 local=stopped inputs=4 node_queries=4 recent=100 K/N/A process/all/history/refresh Esc Ctrl+C restored=true")
 }
 

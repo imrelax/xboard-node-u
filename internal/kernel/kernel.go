@@ -22,9 +22,23 @@ type RestoredError struct {
 func (e *RestoredError) Error() string { return "restored previous configuration: " + e.Cause.Error() }
 func (e *RestoredError) Unwrap() error { return e.Cause }
 
-// ErrInvalidOptions identifies native parser failures, independently of
-// whether the current kernel was left running.
-var ErrInvalidOptions = errors.New("parse sing-box options")
+// Preserve the kernel-specific diagnostic across cold startup, live
+// reconfiguration and the upgrade observer. Never return the parser text.
+var (
+	ErrInvalidOptions    = errors.New("parse sing-box options")
+	ErrInvalidXrayConfig = errors.New("parse xray config")
+)
+
+// InvalidConfigCause returns a safe marker for definitive parse rejections.
+func InvalidConfigCause(err error) error {
+	switch {
+	case errors.Is(err, ErrInvalidOptions):
+		return ErrInvalidOptions
+	case errors.Is(err, ErrInvalidXrayConfig):
+		return ErrInvalidXrayConfig
+	}
+	return nil
+}
 
 // Only expose positions in the merged native configuration. A parser may
 // echo an entire custom rule, an unknown key supplied by a user, or a value.
@@ -37,6 +51,23 @@ func RulePosition(err error) string {
 	}
 	return rulePosition.FindString(err.Error())
 }
+
+// ActivationError is terminal for this application attempt. Retrying from a
+// cached list or a port-hopping rollback callback could race a retiring core.
+// A non-nil Pending closes after the abandoned activation has really unwound.
+// Its completion only permits a new reconciliation, never a delayed commit.
+type ActivationError struct {
+	Cause   error
+	Pending <-chan struct{}
+}
+
+func (e *ActivationError) Error() string {
+	if e.Pending != nil {
+		return "kernel activation aborted, cleanup pending: " + e.Cause.Error()
+	}
+	return "kernel activation aborted: " + e.Cause.Error()
+}
+func (e *ActivationError) Unwrap() error { return e.Cause }
 
 // ErrResourcePreparation signals that the running instance was never stopped.
 var ErrResourcePreparation = errors.New("prepare kernel resources")

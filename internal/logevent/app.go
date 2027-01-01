@@ -35,6 +35,7 @@ func appDescription(msg string) (string, string) {
 // Only exact constant templates and constant descriptions are returned.
 // Arbitrary values, including user-supplied text, must not extend this map.
 var knownApplications = map[string]string{
+	"Xray configuration validation failed":                                      "config_validation_failed",
 	"waiting for a complete configuration and user list":                        "snapshot_pending",
 	"waiting configuration validation failed":                                   "config_validation_failed",
 	"configuration staged, waiting for users":                                   "waiting_users",

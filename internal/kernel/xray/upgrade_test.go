@@ -16,13 +16,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/panel"
-	xnet "github.com/xtls/xray-core/common/net"
-	xcore "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/infra/conf/serial"
 	"io"
 	"math/big"
 	"net"
@@ -36,6 +29,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/cedar2025/xboard-node/internal/panel"
+	xnet "github.com/xtls/xray-core/common/net"
+	xcore "github.com/xtls/xray-core/core"
 )
 
 func upgradeCertificate(t *testing.T) kernel.TLSCert {
@@ -99,7 +99,7 @@ func TestUpgradeRealProtocols(t *testing.T) {
 			_, _ = udp.WriteTo(buf[:n], peer)
 		}
 	}()
-	for _, name := range []string{"vmess", "vless", "trojan", "shadowsocks", "ss2022", "vless-ws", "vless-grpc", "vless-xhttp", "vless-mux", "hysteria"} {
+	for _, name := range []string{"vmess", "vless", "trojan", "shadowsocks", "ss2022", "ss2022-256", "vless-ws", "vless-grpc", "vless-xhttp", "vless-mux", "hysteria"} {
 		t.Run(name, func(t *testing.T) {
 			n := &model.NodeSpec{Protocol: name, ListenIP: "127.0.0.1", ServerPort: freeTestPort(t), Cipher: "aes-128-gcm", CustomRoutes: []map[string]any{{"type": "field", "ip": []string{"127.0.0.1/32"}, "outboundTag": "direct"}}}
 			switch name {
@@ -119,10 +119,14 @@ func TestUpgradeRealProtocols(t *testing.T) {
 				n.Protocol = "vless"
 				n.Network = "xhttp"
 				n.NetworkSettings = map[string]any{"path": "/test", "mode": "packet-up"}
-			case "ss2022":
+			case "ss2022", "ss2022-256":
 				n.Protocol = "shadowsocks"
 				n.Cipher = "2022-blake3-aes-128-gcm"
 				n.ServerKey = base64.StdEncoding.EncodeToString([]byte("server-key-16byt"))
+				if name == "ss2022-256" {
+					n.Cipher = "2022-blake3-aes-256-gcm"
+					n.ServerKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{12}, 32))
+				}
 			}
 			cert := kernel.TLSCert{}
 			if name == "trojan" || name == "hysteria" {
@@ -150,8 +154,12 @@ func TestUpgradeRealProtocols(t *testing.T) {
 					settings["servers"] = []any{map[string]any{"address": "127.0.0.1", "port": n.ServerPort, "password": user.UUID}}
 				case "shadowsocks":
 					password := user.UUID
-					if name == "ss2022" {
-						key := make([]byte, 16)
+					if name == "ss2022" || name == "ss2022-256" {
+						size := 16
+						if name == "ss2022-256" {
+							size = 32
+						}
+						key := make([]byte, size)
 						copy(key, user.UUID)
 						password = n.ServerKey + ":" + base64.StdEncoding.EncodeToString(key)
 					}
@@ -185,7 +193,7 @@ func TestUpgradeRealProtocols(t *testing.T) {
 					outbound["mux"] = map[string]any{"enabled": true, "concurrency": 4}
 				}
 				raw, _ := json.Marshal(map[string]any{"log": map[string]any{"loglevel": "error"}, "outbounds": []any{outbound}})
-				pb, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+				pb, err := loadCompatClient(raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -238,7 +246,7 @@ func TestUpgradeRealProtocols(t *testing.T) {
 			echoRequest(first)
 			second := dial(testUsers[1])
 			echoRequest(second)
-			if name == "vless" || name == "vmess" || name == "shadowsocks" || name == "trojan" || name == "ss2022" || name == "hysteria" {
+			if name == "vless" || name == "vmess" || name == "shadowsocks" || name == "trojan" || name == "ss2022" || name == "ss2022-256" || name == "hysteria" {
 				udpA, udpB := dialDatagram(testUsers[0]), dialDatagram(testUsers[1])
 				echoRequest(udpA)
 				peerA := <-peers
@@ -311,6 +319,37 @@ func TestUpgradeRealProtocols(t *testing.T) {
 			}
 			first.Close()
 			second.Close()
+			if slices.Contains([]string{"vless", "vmess", "trojan", "shadowsocks", "ss2022", "ss2022-256", "hysteria"}, name) {
+				s.Stop()
+				n.ServerPort = freeTestPort(t)
+				installed := New(s.cfg)
+				defer installed.Stop()
+				if err := installed.Start(n, testUsers, cert); err != nil {
+					t.Fatal(err)
+				}
+				um, err := installed.getUserManager()
+				if err != nil || len(um.GetUsers(context.Background())) != 2 {
+					t.Fatal("initial roster incomplete", err)
+				}
+				for _, u := range testUsers {
+					grant, e := testNativeGrant(installed, u.ID)
+					if e != nil {
+						t.Fatal(e)
+					}
+					p := installed.instance.Policy.ForLevel(grant.Level)
+					if !p.Stats.UserUplink || !p.Stats.UserDownlink {
+						t.Fatal("missing per-level statistics")
+					}
+					c := dial(u)
+					echoRequest(c)
+					traffic, _, _, e := installed.GetUserTraffic(context.Background())
+					if e != nil || traffic[u.ID][0] == 0 || traffic[u.ID][1] == 0 {
+						t.Fatalf("initial per-user counters: %v %v", traffic, e)
+					}
+					t.Logf("protocol=%s tag=%s users=2 uid=%d level=%d up/down=%v", name, installed.inboundTag, u.ID, grant.Level, traffic[u.ID])
+					c.Close()
+				}
+			}
 		})
 	}
 }
@@ -423,7 +462,7 @@ func testPanelCDNXHTTP(t *testing.T, realityDownlink bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientConfig, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+	clientConfig, err := loadCompatClient(raw)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,6 +4,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -204,6 +205,37 @@ func TestConfigOutcomeResourceVsNative(t *testing.T) {
 	}
 }
 
+func TestXrayConfigRejectionStateAndRecovery(t *testing.T) {
+	h := startTestHistory(t)
+	s := newTestService(&fakeKernel{running: true})
+	s.cfg.Panel = config.PanelConfig{URL: "http://127.0.0.1", NodeID: 17, Token: "fixture"}
+	s.cfg.InstanceID = "fixture"
+	h.bind(s)
+	s.configPending = true
+	bad := kernelApplyResult{preserved: true, err: errors.Join(kernel.ErrResourcePreparation, kernel.ErrInvalidXrayConfig, errors.New("fixture-secret"))}
+	s.configOutcome(bad, "bad")
+	s.configOutcome(bad, "bad")
+	if s.startupState() != upgradecheck.Invalid {
+		t.Fatal("Xray parse rejection pending")
+	}
+	s.configOutcome(kernelApplyResult{applied: true}, "valid")
+	if s.startupState() == upgradecheck.Invalid {
+		t.Fatal("stale rejection after recovery")
+	}
+	var count int
+	for _, v := range h.rows() {
+		if v.Code == "config_rejected_preserved" {
+			count++
+			if !strings.Contains(v.Message, "validation") || strings.Contains(v.Message, "fixture-secret") || v.Level != "warn" {
+				t.Fatal("bad rejection message")
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("%d rejections", count)
+	}
+}
+
 func TestSpeedCallbackConcurrentPrefix(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newService(&config.Config{Kernel: config.KernelConfig{Type: "singbox", ConfigDir: t.TempDir()}}, nil)
@@ -257,5 +289,48 @@ func TestWaitingWebSocketRequiresBothSnapshots(t *testing.T) {
 		if state := s.startupState(); state != upgradecheck.Waiting || s.kernel.IsRunning() {
 			t.Fatal(configFirst, "both snapshots", state)
 		}
+	}
+}
+
+func TestXrayMigrationWaitingAndDiagnostics(t *testing.T) {
+	type M = map[string]any
+	for _, kind := range []string{"route", "outbound", "xhttp"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg := &config.Config{InstanceID: "demo", Panel: config.PanelConfig{URL: "http://127.0.0.1", NodeID: 17, Token: "fixture"}, Kernel: config.KernelConfig{Type: "xray", ConfigDir: t.TempDir(), LogLevel: "info"}}
+			s := newService(cfg, nil)
+			defer s.kernel.Stop()
+			tr := new(upgradecheck.Tracker)
+			s.SetStartup(tr.Reset([]*config.Config{cfg})[0].Start(17))
+			spec := &model.NodeSpec{Protocol: "vless", Network: "tcp", ListenIP: "127.0.0.1", ServerPort: 443}
+			stream := M{"finalmask": M{"tcp": []M{{"type": "sudoku", "settings": M{"password": "private-fixture"}}}}}
+			var field string
+			switch kind {
+			case "route":
+				spec.CustomRoutes = []M{{"network": "tcp", "outboundTag": "direct", "userLevel": "private-fixture"}}
+				field = "custom_routes[0].userLevel"
+			case "outbound":
+				spec.CustomOutbounds = []model.OutboundConfig{{Protocol: "freedom", Tag: "test", Extra: M{"streamSettings": stream}}}
+				field = "custom_outbounds[0].streamSettings.finalmask.tcp[0].type"
+			case "xhttp":
+				spec.Network = "xhttp"
+				spec.NetworkSettings = M{"extra": M{"downloadSettings": stream}}
+				field = "networkSettings.extra.downloadSettings.finalmask.tcp[0].type"
+			}
+			s.lastConfig = spec
+			s.rosterKnown = true
+			s.lastUsers = []model.UserSpec{}
+			if got := s.startupState(); got != upgradecheck.Invalid || s.kernel.IsRunning() {
+				t.Fatalf("invalid empty roster reported %v", got)
+			}
+			err := s.kernel.(interface{ ValidateWaiting(*model.NodeSpec) error }).ValidateWaiting(spec)
+			args := fmt.Sprint(ruleField(errors.Join(err, errors.New("private-chain")))...)
+			if !strings.Contains(args, field) || strings.Contains(args, "private-") {
+				t.Fatal("bad diagnostic", args)
+			}
+			s.lastConfig = &model.NodeSpec{Protocol: "vless", Network: "tcp", ListenIP: "127.0.0.1", ServerPort: 443}
+			if got := s.startupState(); got != upgradecheck.Waiting || s.kernel.IsRunning() {
+				t.Fatalf("valid empty roster reported %v", got)
+			}
+		})
 	}
 }

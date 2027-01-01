@@ -1,6 +1,11 @@
 package xray
 
 import (
+	"encoding/json"
+	"io"
+	"net"
+	"strconv"
+
 	"bytes"
 	"context"
 	"errors"
@@ -139,5 +144,104 @@ func TestNativeRouteAssetDiscoveryAndCancelledSharedStart(t *testing.T) {
 	}
 	if ipCalls.Load() != 1 || siteCalls.Load() != 1 || !second.IsRunning() || first.IsRunning() {
 		t.Fatalf("ip=%d site=%d unexpected instance state", ipCalls.Load(), siteCalls.Load())
+	}
+}
+
+func TestGeoDataSameCodeDifferentRoots(t *testing.T) {
+	original := t.TempDir()
+	t.Setenv("XRAY_LOCATION_ASSET", original)
+	addr := "127.0.0.1"
+	hit, miss := instanceTestBackend(t, addr+":0", 'Y'), instanceTestBackend(t, addr+":0", 'N')
+	grant := testUsers[:1]
+	for _, kind := range []string{"geoip", "geosite"} {
+		t.Run(kind, func(t *testing.T) {
+			var selected []*model.NodeSpec
+			for i := 0; i < 3; i++ {
+				cfg, n := scopedNode(t, addr, "error")
+				cfg.GeoDataDir = t.TempDir()
+				cfg.CustomOutbound = nil
+				for index, tag := range []string{"matched", "otherwise"} {
+					port := []int{hit, miss}[index]
+					cfg.CustomOutbound = append(cfg.CustomOutbound, M{"tag": tag, "protocol": "freedom", "settings": M{
+						"domainStrategy": "ForceIPv4", "redirect": addr + ":" + strconv.Itoa(port),
+						"finalRules": []M{{"action": "allow", "ip": []string{"127.0.0.1/32"}}},
+					}})
+				}
+				var record proto.Message
+				var key string
+				rule := M{"type": "field", "outboundTag": "matched"}
+				if kind == "geosite" {
+					key = "domain"
+					domain := isolatedName
+					if i == 1 {
+						domain = "different.invalid"
+					}
+					record = &geo.GeoSiteList{Entry: []*geo.GeoSite{{Code: "LOCAL", Domain: []*geo.Domain{{Type: geo.Domain_Full, Value: domain}}}}}
+				} else {
+					key = "ip"
+					ip := net.ParseIP(addr).To4()
+					if i == 1 {
+						ip = net.ParseIP("127.0.0.2").To4()
+					}
+					record = &geo.GeoIPList{Entry: []*geo.GeoIP{{Code: "LOCAL", Cidr: []*geo.CIDR{{Ip: ip, Prefix: 32}}}}}
+				}
+				rule[key] = []string{kind + ":LOCAL"}
+				fb := M{"type": "field", "network": "tcp", "outboundTag": "otherwise"}
+				// A file rule is evaluated ahead of a panel route that also matches.
+				cfgFile := M{"dns": M{"hosts": M{isolatedName: addr}, "servers": []string{"localhost"}}, "routing": M{"rules": []M{rule}}}
+				raw, _ := json.Marshal(cfgFile)
+				if err := os.WriteFile(cfg.CustomConfig, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+				n.CustomRoutes = []M{fb}
+				data, err := proto.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = os.WriteFile(filepath.Join(cfg.GeoDataDir, kind+".dat"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				owner := New(cfg)
+				if err = PreflightConfig(cfg, n, grant, kernel.TLSCert{}); err != nil {
+					t.Fatal(err)
+				}
+				if err = owner.Start(n, grant, kernel.TLSCert{}); err != nil {
+					t.Fatal(err)
+				}
+				defer owner.Stop()
+				if os.Getenv("XRAY_LOCATION_ASSET") != original {
+					t.Fatal("asset root leaked into process")
+				}
+				selected = append(selected, n)
+				for j, v := range selected {
+					want := byte('Y')
+					if j == 1 {
+						want = 'N'
+					}
+					if kind == "geosite" {
+						scopedOpen(t, v.ServerPort, hit, grant[0], addr, want).Close()
+					} else {
+						f, e := net.DialTimeout("tcp4", addr+":"+strconv.Itoa(v.ServerPort), time.Second)
+						if e != nil {
+							t.Fatal(e)
+						}
+						f.SetDeadline(time.Now().Add(time.Second * 2))
+						_, e = f.Write(buildVLESSv0Handshake(t, grant[0].UUID, hit, []byte("?")))
+						if e == nil {
+							e = readVLESSResponseHeader(t, f)
+						}
+						var got [1]byte
+						if e == nil {
+							_, e = io.ReadFull(f, got[:])
+						}
+						f.Close()
+						if e != nil || got[0] != want {
+							t.Fatalf("root %d received %q expected %c, err %v", j, got, want, e)
+						}
+					}
+					t.Logf("installed=%d queried=%d backend=%c", i+1, j+1, want)
+				}
+			}
+		})
 	}
 }

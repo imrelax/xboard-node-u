@@ -19,7 +19,7 @@ import (
 	app "github.com/xtls/xray-core/app/log"
 	xe "github.com/xtls/xray-core/common/errors"
 	xl "github.com/xtls/xray-core/common/log"
-	xc "github.com/xtls/xray-core/core"
+	xc "github.com/xtls/xray-core/core/runtime"
 )
 
 // Replace only the writer below the native per-instance queues. Capture the
@@ -100,16 +100,13 @@ func captureNativeLogs(t *testing.T) func(*xl.Binding) *captureLog {
 		}
 		return c
 	}
-	if err := app.RegisterHandlerCreator(app.LogType_Console, func(_ app.LogType, o app.HandlerCreatorOptions) (xl.Handler, error) {
+	previous := app.HandlerCreators[app.LogType_Console]
+	app.HandlerCreators[app.LogType_Console] = func(_ app.LogType, o app.HandlerCreatorOptions) (xl.Handler, error) {
 		c := get(o.Binding)
 		return o.Binding.NewLogger(func() xl.Writer { return &captureWriter{c, o.Binding} }), nil
-	}); err != nil {
-		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = app.RegisterHandlerCreator(app.LogType_Console, func(_ app.LogType, o app.HandlerCreatorOptions) (xl.Handler, error) {
-			return o.Binding.NewLogger(xl.CreateStdoutLogWriter()), nil
-		})
+		app.HandlerCreators[app.LogType_Console] = previous
 		mu.Lock()
 		defer mu.Unlock()
 		for b, c := range logs {
@@ -193,7 +190,7 @@ func TestNodeLogInstanceIsolation(t *testing.T) {
 					ctx := xl.WithBinding(context.Background(), x.logs)
 					if round == 2 {
 						// The v2.5.0 baseline supplied only the native instance key.
-						ctx = context.WithValue(context.Background(), xc.XrayKey(1), x.instance)
+						ctx = xc.ContextWithInstance(context.Background(), x.instance)
 						if xl.BindingFrom(ctx) != x.logs {
 							t.Fatal("native context lost its owner")
 						}
@@ -347,10 +344,18 @@ func TestNodeLogInstanceIsolation(t *testing.T) {
 		echo()
 		bad = *b.nodeConfig
 		duplicate := []model.UserSpec{testUsers[0], testUsers[0]}
-		if err := b.Start(&bad, duplicate, kernel.TLSCert{}); !errors.Is(err, kernel.ErrResourcePreparation) || b.logs != old || !strings.Contains(err.Error(), "create xray") {
+		if err := b.Start(&bad, duplicate, kernel.TLSCert{}); !errors.Is(err, kernel.ErrResourcePreparation) || b.logs != old || !strings.Contains(err.Error(), "duplicate account") {
+			t.Fatal("expected rejection before native mutation", err)
+		}
+		echo()
+		// Account collisions now fail before construction. A valid rule targeting
+		// an absent balancer fails inside the native Router.Init instead.
+		bad.CustomRoutes = []M{{"type": "field", "network": "tcp", "balancerTag": "absent"}}
+		if err := b.Start(&bad, testUsers[:1], kernel.TLSCert{}); !errors.Is(err, kernel.ErrResourcePreparation) || b.logs != old || !strings.Contains(err.Error(), "create xray") || !strings.Contains(err.Error(), "absent") {
 			t.Fatal("expected native construction failure", err)
 		}
 		echo()
+		bad = *b.nodeConfig
 		occupied, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -376,7 +381,7 @@ func TestNodeLogOwnerLifecycle(t *testing.T) {
 		get := captureNativeLogs(t)
 		a, b := logListener(t, "info"), logListener(t, "error")
 		x, y := a.logs, b.logs
-		ctx := context.WithValue(context.Background(), xc.XrayKey(1), a.instance)
+		ctx := xc.ContextWithInstance(context.Background(), a.instance)
 		otherCtx := xl.WithBinding(context.Background(), y)
 		// An auxiliary non-managed client may register and close its own
 		// upstream handler between two managed log calls.
@@ -389,7 +394,7 @@ func TestNodeLogOwnerLifecycle(t *testing.T) {
 		if err := other.Close(); err != nil {
 			t.Fatal(err)
 		}
-		count := UnassignedLogs()
+		count := unownedLogs.Load()
 		xe.LogInfo(ctx, "owned-info")
 		xe.LogWarning(otherCtx, "hidden-warning")
 		xe.LogError(otherCtx, "owned-error")
@@ -403,7 +408,7 @@ func TestNodeLogOwnerLifecycle(t *testing.T) {
 		xe.LogWarning(context.Background(), "after-all-closed")
 		left := strings.Join(get(x).messages(), " ")
 		right := strings.Join(get(y).messages(), " ")
-		delta := UnassignedLogs() - count
+		delta := unownedLogs.Load() - count
 		t.Logf("unassigned delta=%d retired rejected=%d", delta, x.Stats().Rejected)
 		if delta != 4 || !strings.Contains(left, "owned-info") || !strings.Contains(right, "owned-error") || strings.Contains(right, "hidden-warning") || strings.Contains(left+right, "process") || strings.Contains(left+right, "retired") || x.Stats().Rejected == 0 {
 			t.Fatal("wrong fallback or severity")
@@ -512,4 +517,142 @@ func TestNodeLogOwnerLifecycle(t *testing.T) {
 		}
 		t.Logf("100 cycles, last generation=%d, writers closed=200, active=false", prev.Generation)
 	})
+}
+
+// Queue actual route messages behind a paused writer. Later routing decisions,
+// severity changes and a successor on the same port must not rewrite them.
+func checkQueuedAccess(t *testing.T, hops int, holdAfterStop bool) {
+	get := captureNativeLogs(t)
+	u := testUsers[0]
+	x, port, cert := loopbackFixture(t, hops, u, nil, false)
+	spec := x.nodeConfig
+	x.Stop()
+	owner := testutil.NewLogOwner(42)
+	x.SetLogOwner(owner)
+	users := []model.UserSpec{u}
+	if err := x.Start(spec, users, cert); err != nil {
+		t.Fatal(err)
+	}
+	b := x.logs
+	old := get(b)
+	unlock := sync.OnceFunc(func() { close(old.release) })
+	defer unlock()
+	before, e := x.ReadLogLevel()
+	if e != nil {
+		t.Fatal(e)
+	}
+	first, e := x.SetLogLevel(before, "info")
+	if e != nil || first.Generation != b.Generation() {
+		t.Fatal(e, first)
+	}
+	owner.Take()
+	ctx := xl.WithBinding(t.Context(), b)
+	xl.RecordContext(ctx, &xl.AccessMessage{From: "hold-first", To: "slow-writer"})
+	select {
+	case <-old.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no access writer")
+	}
+	c, peer := loopbackRequest(t, port, u, "127.0.0.1", 57)
+	loopbackResponse(t, c, peer, 23)
+	marker := "accepted tcp:" + peer.LocalAddr().String()
+	next, err := x.SetLogLevel(first, "warn")
+	if err != nil || next.Generation != first.Generation || next.Version != first.Version+1 {
+		t.Fatal(next, err)
+	}
+	xl.RecordContext(ctx, &xl.DNSLog{Domain: "excluded.invalid"})
+	xe.LogInfo(ctx, "excluded-info")
+	xe.LogWarning(ctx, "fixture-previous connection refused")
+	if b.Stats().Pending < uint64(hops+2) {
+		t.Fatal("access entries not pending", b.Stats())
+	}
+	if strings.Contains(strings.Join(old.messages(), "\n"), marker) {
+		t.Fatal("queue bypassed")
+	}
+	c.Close()
+	peer.Close()
+	end := make(chan struct{})
+	start := time.Now()
+	go func() { x.Stop(); close(end) }()
+	for deadline := time.Now().Add(time.Second); ; {
+		if _, live := b.Current(); !live {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("old generation is accepting")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !holdAfterStop {
+		unlock()
+	}
+	select {
+	case <-end:
+	case <-time.After(4 * time.Second):
+		t.Fatal("shutdown budget exceeded")
+	}
+	elapsed := time.Since(start)
+	queue := b.Stats()
+	t.Logf("hops=%d owner=%d version=%d->%d stop=%v stats=%+v", hops, b.Generation(), first.Version, next.Version, elapsed, queue)
+	if holdAfterStop {
+		if elapsed < logDrainTimeout || queue.Pending == 0 || queue.Accepted == queue.Written || queue.Dropped != 0 {
+			t.Fatal("unverified early completion", queue)
+		}
+	} else if queue.Pending != 0 || queue.Closed != 2 {
+		t.Fatal("normal drain", queue)
+	}
+	events := owner.Take()
+	var admitted int
+	for _, e := range events {
+		if e.Generation != 1 || e.NodeID != 42 || e.Kernel != "xray" || e.ListenPort != port || strings.Contains(fmt.Sprint(e), "excluded.invalid") || strings.Contains(fmt.Sprint(e), marker) {
+			t.Fatalf("unexpected event %+v", e)
+		}
+		if e.Code == "connection_refused" && e.Level == "warn" {
+			admitted++
+		}
+	}
+	if admitted != 1 {
+		t.Fatalf("missing warning: %v", events)
+	}
+	if err := x.Start(spec, users, cert); err != nil {
+		t.Fatal(err)
+	}
+	fresh := x.logs
+	if _, err := x.SetLogLevel(next, "debug"); err == nil || fresh == b {
+		t.Fatal("stale level changed successor")
+	}
+	xe.LogError(x.instance.Ctx, "fixture-current")
+	unlock()
+	select {
+	case <-b.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer not closed after release")
+	}
+	x.Stop()
+	lines := strings.Join(old.messages(), "\n")
+	current := strings.Join(get(fresh).messages(), "\n")
+	if strings.Contains(current, marker) || strings.Contains(current, "fixture-previous") || strings.Contains(lines, "fixture-current") || strings.Contains(lines, "excluded-info") || strings.Count(lines, "fixture-previous") != 1 || strings.Count(current, "fixture-current") != 1 {
+		t.Fatal(lines, current)
+	}
+	if strings.Count(lines, marker) != hops+1 {
+		t.Fatalf("wanted %d access records: %s", hops+1, lines)
+	}
+	tag := "vless-in"
+	for i := 0; i <= hops; i++ {
+		out := "direct"
+		if i < hops {
+			out = fmt.Sprintf("via-%d", i+1)
+		}
+		expected := fmt.Sprintf("%s [%s -> %s]", marker, tag, out)
+		if strings.Count(lines, expected) != 1 {
+			t.Fatalf("missing route %q: %s", expected, lines)
+		}
+		t.Logf("wrote %s", expected)
+		tag = fmt.Sprintf("review-%d", i+1)
+	}
+}
+func TestQueuedAccessSnapshots(t *testing.T) {
+	for hops := 0; hops < 3; hops++ {
+		t.Run(fmt.Sprintf("hops-%d", hops), func(t *testing.T) { checkQueuedAccess(t, hops, false) })
+	}
 }

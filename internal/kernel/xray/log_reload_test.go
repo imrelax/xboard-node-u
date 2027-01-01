@@ -7,7 +7,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/testutil"
-	applog "github.com/xtls/xray-core/app/log"
+
 	"github.com/xtls/xray-core/common/log"
 )
 
@@ -25,7 +25,7 @@ func TestNodeLogReload(t *testing.T) {
 		if err := x.Reload(&next, testUsers[:1], kernel.TLSCert{}); err != nil {
 			t.Fatal(err)
 		}
-		got := x.instance.GetFeature((*applog.Instance)(nil)).(*applog.Instance).Severity()
+		got := x.instance.Logger.Severity()
 		t.Logf("listener=%d before=%p after=%p level=%s", n.ServerPort, before, x.instance, got)
 		if x.instance != before || got != log.Severity_Warning || n.KernelLogLevel != "info" || x.nodeConfig.KernelLogLevel != "warn" {
 			t.Fatal("threshold, identity or saved config disagrees")

@@ -224,7 +224,7 @@ func TestNodeLogViewSelection(t *testing.T) {
 			t.Fatal("empty result must be empty")
 		}
 		for i := 1; i <= 5; i++ {
-			n, s := logExit(fmt.Errorf("wrapper: %w", &logError{i, "reason"}))
+			n, s := logExit(fmt.Errorf("wrapper: %w", &logError{i, logLiteral("reason")}))
 			if n != i || s != "reason" {
 				t.Fatal(n, s)
 			}
@@ -242,7 +242,7 @@ func TestNodeLogFollowRestartOff(t *testing.T) {
 	v, err := parseLogView([]string{"--all", "--output", "jsonl", "-n", "1", "-f"})
 	checkLog(t, err)
 	var stopped time.Time
-	out := &logOutput{json: true, notice: func(s string) error { t.Fatal("unexpected notice", s); return nil }, line: func(e logstore.Event) error {
+	out := &logOutput{json: true, notice: func(s logText) error { t.Fatal("unexpected notice", s); return nil }, line: func(e logstore.Event) error {
 		if !stopped.IsZero() || e.Message != "before-stop" {
 			t.Fatal("unexpected row", e.Seq)
 		}
@@ -283,7 +283,7 @@ func TestNodeLogViewDuringRestart(t *testing.T) {
 	done := make(chan error, 1)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	o := logOutput{menu: true, notice: func(s string) error { notice <- s; return nil }, line: func(e logstore.Event) error { data <- e.Message; return nil }}
+	o := logOutput{menu: true, notice: func(s logText) error { notice <- s[logZH]; return nil }, line: func(e logstore.Event) error { data <- e.Message; return nil }}
 	go func() { done <- q.cl.query(ctx, v, &o) }()
 	waitFor := func(ch chan string, want string) {
 		t.Helper()

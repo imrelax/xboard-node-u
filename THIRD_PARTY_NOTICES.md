@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Xboard-Node | https://github.com/cedar2025/Xboard-Node ，开发起点 dev 提交 `0a29338` | 原项目 README 声明 MPL-2.0；根目录 `LICENSE` 补充标准文本，保留原代码作者归属 |
 | sing-box | https://github.com/SagerNet/sing-box ，v1.14.11，`dd41fd809165ededc39f55d8017713cc7a223b30` | GPLv3-or-later，及上游对名称/关联声明的附加文字；原样保存在 `licenses/sing-box-LICENSE.txt` |
-| Xray-core | https://github.com/XTLS/Xray-core ，v26.11.9，`676eaf66f8f05d4d558ee7a74b4736623d3feeb9` | MPL-2.0，见 `licenses/Xray-core-MPL-2.0.txt` |
+| Xray-core | https://github.com/XTLS/Xray-core ，v26.12.31，`b1ed35bdafa1625a8764fe8df95009fc66df0841` | MPL-2.0，见 `licenses/Xray-core-MPL-2.0.txt` |
 | sing-vmess | https://github.com/SagerNet/sing-vmess ，`389585b06e6fe2c801c1209cdf9aba5aaa2b1198` | GPLv3-or-later，见 `licenses/sing-vmess-LICENSE.txt` |
 | sing-quic | https://github.com/SagerNet/sing-quic ，`4e091c6056158a16dc623e6be8366ccdeb91a962` | GPLv3-or-later，见 `licenses/sing-quic-LICENSE.txt` |
 

@@ -7,6 +7,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	gorillaws "github.com/gorilla/websocket"
+	xrayws "github.com/xtls/xray-core/common/websocket"
 	corews "github.com/xtls/xray-core/transport/internet/websocket"
 	"net"
 	"net/http"
@@ -27,11 +28,10 @@ func auditNode(t *testing.T, proto string) (*Xray, *model.NodeSpec, []model.User
 	return x, n, a
 }
 func TestAuditOrdinaryWSClose(t *testing.T) {
-	x, n, us := auditNode(t, "vless")
-	cch := make(chan *gorillaws.Conn, 1)
-	up := gorillaws.Upgrader{}
+	x, _, us := auditNode(t, "vless")
+	cch := make(chan *xrayws.Conn, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, e := up.Upgrade(w, r, nil)
+		c, e := xrayws.Upgrade(w, r, "")
 		if e == nil {
 			cch <- c
 		}
@@ -44,11 +44,11 @@ func TestAuditOrdinaryWSClose(t *testing.T) {
 	defer peer.Close()
 	c := <-cch
 	handle := corews.NewConnection(c, c.RemoteAddr(), nil, 0)
-	ac, e := toMemoryUser("vless", n, us[0])
+	ac, e := testNativeGrant(x, us[0].ID)
 	if e != nil || !x.limitDispatcher.registerManagedSession(context.Background(), ac, handle) {
 		t.Fatal("register")
 	}
-	e = c.UnderlyingConn().Close()
+	e = c.Conn.Close()
 	if e != nil {
 		t.Fatal(e)
 	}

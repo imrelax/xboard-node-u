@@ -33,11 +33,11 @@ func validateWithNode(ctx context.Context, root *config.RootConfig, dir string, 
 	if err != nil {
 		return err
 	}
-	if len(files) == 0 {
-		return nil
-	}
 	if upgrade {
 		upgradecheck.LabelInputs(os.Stderr, instances, files)
+	}
+	if len(files) == 0 {
+		return nil
 	}
 	var input bytes.Buffer
 	if err := json.NewEncoder(&input).Encode(files); err != nil {

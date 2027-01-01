@@ -1,7 +1,6 @@
 package xray
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -21,7 +20,6 @@ import (
 	"github.com/cedar2025/xboard-node/internal/panel"
 	xnet "github.com/xtls/xray-core/common/net"
 	core "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
 func TestCredentialRotationTransportContinuity(t *testing.T) {
@@ -44,12 +42,26 @@ func TestCredentialRotationTransportContinuity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, transport := range []string{"tcp", "ws", "httpupgrade", "reality"} {
+	for _, transport := range []string{"plain", "tcp", "ws", "httpupgrade", "reality", "grpc", "xhttp"} {
 		t.Run(transport, func(t *testing.T) {
 			kcfg := config.KernelConfig{Type: "xray", ConfigDir: t.TempDir(), LogLevel: "error", CustomOutbound: []M{{"tag": "direct", "protocol": "freedom", "settings": M{"finalRules": []M{{"action": "allow", "ip": []string{"127.0.0.1/32"}}}}}}}
 			port := freeTestPort(t)
 			pc := &panel.NodeConfig{Protocol: "vless", ListenIP: "127.0.0.1", ServerPort: port, Network: transport, TLS: 1, TLSSettings: M{"server_name": "localhost"}}
 			stream := M{"network": transport, "security": "tls", "tlsSettings": M{"serverName": "localhost", "alpn": []string{"http/1.1"}, "pinnedPeerCertSha256": certPin(cert)}}
+			switch transport {
+			case "plain":
+				pc.Network = "tcp"
+				pc.TLS = 0
+				pc.TLSSettings = nil
+				stream = M{"network": "tcp"}
+			case "grpc":
+				pc.NetworkSettings = M{"serviceName": "rotation"}
+				stream["grpcSettings"] = pc.NetworkSettings
+				stream["tlsSettings"].(M)["alpn"] = []string{"h2"}
+			case "xhttp":
+				pc.NetworkSettings = M{"path": "/rotate", "mode": "packet-up"}
+				stream["xhttpSettings"] = pc.NetworkSettings
+			}
 			if transport == "reality" {
 				pc.Network = "tcp"
 				pc.TLS = 2
@@ -73,7 +85,7 @@ func TestCredentialRotationTransportContinuity(t *testing.T) {
 			dial := func(uuid string) net.Conn {
 				settings := M{"vnext": []M{{"address": "127.0.0.1", "port": port, "users": []M{{"id": uuid, "encryption": "none"}}}}}
 				raw, _ := json.Marshal(M{"log": M{"loglevel": "error"}, "outbounds": []M{{"protocol": "vless", "settings": settings, "streamSettings": stream}}})
-				pb, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+				pb, err := loadCompatClient(raw)
 				if err != nil {
 					t.Fatal(err)
 				}

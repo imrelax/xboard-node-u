@@ -14,7 +14,7 @@ import (
 
 func TestConcurrentAdmissionAndStatistics(t *testing.T) {
 	d := newTestDispatcher()
-	d.UpdateLimits(map[string]int{"user": 1}, map[string]int{"user": 4}, nil)
+	d.UpdateLimits(map[string]int{"user": 1}, map[string]int{"user": 4})
 	var wg sync.WaitGroup
 	for worker := 0; worker < 4; worker++ {
 		wg.Add(1)

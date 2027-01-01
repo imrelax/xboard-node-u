@@ -40,19 +40,22 @@ import (
 const maxImmediateStaleRetries = 2
 
 type Service struct {
-	cfg          *config.Config
-	source       controlplane.Source
-	sink         controlplane.Sink
-	kernel       kernel.Kernel
-	portHopping  *porthopping.Manager
-	tracker      *tracker.Tracker
-	batchDone    chan struct{}
-	batchDisk    sync.Mutex
-	batchStats   atomic.Pointer[spoolStatus]
-	limiter      *limiter.Limiter
-	speedTracker *limiter.SpeedTracker
-	userPolicy   kernel.UserPolicy
-	cert         *cert.Manager
+	cfg           *config.Config
+	source        controlplane.Source
+	sink          controlplane.Sink
+	kernel        kernel.Kernel
+	retiring      <-chan struct{} // event-loop owned, never retries a stale target
+	portHopping   *porthopping.Manager
+	tracker       *tracker.Tracker
+	batchDone     chan struct{}
+	batchDisk     sync.Mutex
+	flushRequests chan trafficFlush
+	flushBusy     atomic.Bool
+	batchStats    atomic.Pointer[spoolStatus]
+	limiter       *limiter.Limiter
+	speedTracker  *limiter.SpeedTracker
+	userPolicy    kernel.UserPolicy
+	cert          *cert.Manager
 
 	baseCertCfg       config.CertConfig
 	baseCertInit      bool
@@ -94,9 +97,11 @@ type Service struct {
 	pullBackoff          apiBackoff // backoff for panel pull failures
 	pushBackoff          apiBackoff // backoff for panel push failures
 
-	// The service loop owns reportDone; the reporter closes it after restoring any unsent traffic.
-	reportDone <-chan struct{}
-	pullActive atomic.Bool
+	// The service loop owns both fields. Shutdown waits for all reports,
+	// but only a legacy report carrying bytes can restore them on failure.
+	reportDone       <-chan struct{}
+	reportHasTraffic bool
+	pullActive       atomic.Bool
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
 	pullResults chan pullResult
 
@@ -264,21 +269,22 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	st := limiter.NewSpeedTracker(l)
 
 	svc := &Service{
-		cfg:          cfg,
-		source:       cp,
-		sink:         cp,
-		kernel:       k,
-		portHopping:  porthopping.New(cfg.Kernel.ConfigDir),
-		tracker:      tracker.New(),
-		limiter:      l,
-		userPolicy:   kernel.UserPolicy{OnDeviceLimitRejected: l.RecordDeviceLimitRejection},
-		speedTracker: st,
-		cert:         certMgr,
-		baseCertCfg:  cloneCertConfig(cfg.Cert),
-		baseCertInit: true,
-		wsEvents:     make(chan controlplane.Event, 16),
-		wsStatus:     controlplane.NewStatusMailbox(),
-		pullResults:  make(chan pullResult, 1),
+		cfg:           cfg,
+		source:        cp,
+		sink:          cp,
+		kernel:        k,
+		portHopping:   porthopping.New(cfg.Kernel.ConfigDir),
+		tracker:       tracker.New(),
+		limiter:       l,
+		userPolicy:    kernel.UserPolicy{OnDeviceLimitRejected: l.RecordDeviceLimitRejection},
+		speedTracker:  st,
+		cert:          certMgr,
+		baseCertCfg:   cloneCertConfig(cfg.Cert),
+		baseCertInit:  true,
+		wsEvents:      make(chan controlplane.Event, 16),
+		flushRequests: make(chan trafficFlush, 1),
+		wsStatus:      controlplane.NewStatusMailbox(),
+		pullResults:   make(chan pullResult, 1),
 	}
 	// Install once. A speed callback can outlive the kernel that triggered it.
 	st.SetLogCallback(func(msg string) {
@@ -321,7 +327,7 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 			switch {
 			case errors.Is(runErr, controlplane.ErrMachineSnapshotPending):
 				s.startup.Set(upgradecheck.Pending)
-			case errors.Is(runErr, kernel.ErrInvalidOptions):
+			case kernel.InvalidConfigCause(runErr) != nil:
 				s.startup.Set(upgradecheck.Invalid)
 			default:
 				s.startup.Set(upgradecheck.Failed)
@@ -392,6 +398,9 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 		select {
 		case <-ctx.Done():
 			return nil
+
+		case request := <-s.flushRequests:
+			s.startTrafficFlush(ctx, request)
 
 		case <-trackTicker.C:
 			s.trackAndEnforce(ctx)
@@ -552,8 +561,8 @@ func (s *Service) initialSetup(ctx context.Context) error {
 			s.logger().Info("waiting for a complete configuration and user list")
 		}
 	} else if initial := s.applyKernelWithTLS(bootstrap.Config, bootstrap.Users, false, s.cert.TLSCert()); !initial.applied {
-		if errors.Is(initial.err, kernel.ErrInvalidOptions) {
-			return fmt.Errorf("start kernel: %w", kernel.ErrInvalidOptions)
+		if cause := kernel.InvalidConfigCause(initial.err); cause != nil {
+			return fmt.Errorf("start kernel: %w", cause)
 		}
 		return fmt.Errorf("start kernel")
 	}
@@ -792,6 +801,11 @@ func (s *Service) discoverPush(ctx context.Context) pushDiscoveryResult {
 	return r
 }
 
+func pushHeaderAuth(client any) bool {
+	mode, ok := client.(interface{ HeaderAuth() bool })
+	return ok && mode.HeaderAuth()
+}
+
 func (s *Service) applyPushDiscovery(ctx context.Context, result pushDiscoveryResult) {
 	client, err := result.client, result.err
 	if err != nil || ctx.Err() != nil {
@@ -802,7 +816,7 @@ func (s *Service) applyPushDiscovery(ctx context.Context, result pushDiscoveryRe
 		return
 	}
 	if old, ok := s.wsClient.(interface{ Endpoint() string }); ok {
-		if next, ok := client.(interface{ Endpoint() string }); ok && old.Endpoint() == next.Endpoint() {
+		if next, ok := client.(interface{ Endpoint() string }); ok && old.Endpoint() == next.Endpoint() && pushHeaderAuth(old) == pushHeaderAuth(next) {
 			return
 		}
 	}
@@ -1491,6 +1505,10 @@ func (s *Service) stopKernelInstance() {
 	if s.lastConfig != nil && s.level.pending == nil {
 		s.level.stage(s.lastConfig.KernelLogLevel)
 	}
+	s.collectFinalTraffic()
+}
+
+func (s *Service) collectFinalTraffic() {
 	// Both backends retain cumulative counters across stops. Process only the
 	// delta since the preceding sample, including on repeated stops.
 	traffic, _, _, err := s.kernel.GetUserTraffic(context.Background())
@@ -1516,7 +1534,27 @@ func (s *Service) trackKernelListener(nc *model.NodeSpec, activate func() error)
 	return s.portHopping.TrackListener("", 0, activate)
 }
 
+// cleanupPending is only called by the serialized event loop. Readiness
+// never commits the failed target. A later event must supply current data.
+func (s *Service) cleanupPending() bool {
+	if s.retiring == nil {
+		return false
+	}
+	select {
+	case <-s.retiring:
+		s.retiring = nil
+		return false
+	default:
+		return true
+	}
+}
+
 func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec, reload bool, tlsCert kernel.TLSCert) (result kernelApplyResult) {
+	if s.cleanupPending() {
+		result.cold = true
+		result.err = &kernel.ActivationError{Cause: errors.New("previous start still exiting"), Pending: s.retiring}
+		return result
+	}
 	portRange := ""
 	if nc.HY2Settings != nil {
 		portRange = nc.HY2Settings.PortRange
@@ -1532,6 +1570,11 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 	result.cold = wasStopped
 	preserved := false
 	retain := func(err error) bool {
+		var aborted *kernel.ActivationError
+		if errors.As(err, &aborted) {
+			s.retiring = aborted.Pending
+			return true // no in-place retry or rollback from the old roster
+		}
 		var restored *kernel.RestoredError
 		if errors.As(err, &restored) {
 			result.rolledBackUsers = cloneUsersNonNil(restored.Users)
@@ -1569,9 +1612,14 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 			return nil
 		}
 		s.stopKernelInstance()
-		if old := s.appliedState.Config; old != nil && len(s.appliedState.Users) > 0 {
+		safe := model.IntersectUsers(s.appliedState.Users, users)
+		if old := s.appliedState.Config; old != nil && len(safe) > 0 {
 			if err := s.trackKernelListener(old, func() error {
-				if err := s.kernel.Start(old, s.appliedState.Users, s.appliedState.TLSCert); err != nil {
+				if err := s.kernel.Start(old, safe, s.appliedState.TLSCert); err != nil {
+					var aborted *kernel.ActivationError
+					if errors.As(err, &aborted) {
+						s.retiring = aborted.Pending
+					}
 					return err
 				}
 				actual, err := s.verifyStartedLevel(old)
@@ -1585,7 +1633,7 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 			}); err != nil {
 				return err
 			}
-			result.rolledBackUsers = cloneUsersNonNil(s.appliedState.Users)
+			result.rolledBackUsers = safe
 		}
 		return nil
 	}
@@ -1608,11 +1656,18 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 	}
 	if err != nil {
 		if !s.kernel.IsRunning() {
+			if !wasStopped {
+				s.collectFinalTraffic()
+			}
 			s.scope.Status("failed")
 		}
 		result.err = err
 		if wasStopped && !s.kernel.IsRunning() {
-			s.logger().Error("failed to start kernel", "error", err)
+			if errors.Is(err, kernel.ErrInvalidXrayConfig) {
+				s.logger().Error("Xray configuration validation failed", "error", err)
+			} else {
+				s.logger().Error("failed to start kernel", "error", err)
+			}
 		}
 		return result
 	}
@@ -1962,15 +2017,15 @@ func (s *Service) clearActivityIfStopped() bool {
 	return false
 }
 
-func (s *Service) trackAndEnforce(ctx context.Context) {
+func (s *Service) trackAndEnforce(ctx context.Context) bool {
 	if s.clearActivityIfStopped() {
-		return
+		return false
 	}
 
 	traffic, aliveIPs, connCount, err := s.kernel.GetUserTraffic(ctx)
 	if err != nil {
 		s.logger().Debug("get user traffic failed", "error", err)
-		return
+		return false
 	}
 
 	s.tracker.Process(traffic, aliveIPs, connCount)
@@ -1983,6 +2038,7 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 			s.logger().Debug(fmt.Sprintf("tracker: %d conns, %d users online", connCount, len(traffic)))
 		}
 	}
+	return true
 }
 
 // pushReportAsync sends the report in a background goroutine so the select
@@ -2064,6 +2120,7 @@ func (s *Service) startReport() {
 
 	done := make(chan struct{})
 	s.reportDone = done
+	s.reportHasTraffic = len(traffic) > 0
 	logger := s.logger().Snapshot()
 	go func() {
 		defer close(done)
@@ -2278,6 +2335,9 @@ func ValidateStandaloneFields(cfg config.KernelConfig, node *config.StandaloneNo
 	}
 	var supported []string
 	if cfg.Type == "xray" {
+		if err := xray.CheckStandaloneTransport(spec); err != nil {
+			return err
+		}
 		supported = xray.New(cfg).Protocols()
 	} else {
 		supported = singbox.New(cfg).Protocols()

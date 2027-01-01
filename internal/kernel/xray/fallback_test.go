@@ -180,7 +180,7 @@ health_port: 0
 			raw, _ := json.Marshal(M{"log": M{"loglevel": "error"}, "outbounds": []M{{"protocol": protocol, "settings": settings,
 				"streamSettings": M{"network": "tcp", "security": "tls", "tlsSettings": M{
 					"serverName": "localhost", "alpn": []string{"http/1.1"}, "pinnedPeerCertSha256": certPin(cert)}}}}})
-			pb, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+			pb, err := loadCompatClient(raw)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -30,7 +30,7 @@ func (p processLog) Severity() log.Severity { return log.Severity_Warning }
 // never the most recently registered handler or the last active instance.
 func (processLog) InstanceBinding(ctx context.Context) *log.Binding {
 	if owner := core.FromContext(ctx); owner != nil {
-		return owner.LogBinding()
+		return log.ExplicitBinding(owner.Ctx)
 	}
 	return nil
 }
@@ -64,9 +64,6 @@ func newLogBinding(runtime *logevent.Runtime) *log.Binding {
 	}
 	return log.NewBinding(nil)
 }
-
-// UnassignedLogs counts records routed to the process, never a node.
-func UnassignedLogs() uint64 { return unownedLogs.Load() }
 
 func (x *Xray) retireLog(b *log.Binding) {
 	if b == nil {

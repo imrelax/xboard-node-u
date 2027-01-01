@@ -13,11 +13,11 @@ func TestDeviceReferencesAcrossLimitTransitions(t *testing.T) {
 	d := newTestDispatcher()
 	e := userEmail(17)
 	ids := map[string]int{e: 17}
-	d.UpdateLimits(ids, nil, nil)
+	d.UpdateLimits(ids, nil)
 	if d.checkDeviceLimit(e, "127.0.0.1", true) {
 		t.Fatal("first denied")
 	}
-	d.UpdateLimits(ids, map[string]int{e: 1}, nil)
+	d.UpdateLimits(ids, map[string]int{e: 1})
 	if !d.checkDeviceLimit(e, "127.0.0.2", true) {
 		t.Fatal("expected occupied")
 	}
@@ -25,7 +25,7 @@ func TestDeviceReferencesAcrossLimitTransitions(t *testing.T) {
 	if d.checkDeviceLimit(e, "127.0.0.2", true) {
 		t.Fatal("slot leaked")
 	}
-	d.UpdateLimits(ids, nil, nil)
+	d.UpdateLimits(ids, nil)
 	d.delConn(e, "127.0.0.2")
 	ips, _ := d.GetConnectionState()
 	if len(ips) != 0 {

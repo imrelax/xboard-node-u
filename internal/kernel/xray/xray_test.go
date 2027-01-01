@@ -16,13 +16,11 @@ import (
 	"github.com/cedar2025/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
 	xrayUUID "github.com/xtls/xray-core/common/uuid"
-	xrayCore "github.com/xtls/xray-core/core"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
-	xraystats "github.com/xtls/xray-core/features/stats"
+	xruntime "github.com/xtls/xray-core/core/runtime"
 	"golang.org/x/time/rate"
 )
 
-func newStatsManager(t *testing.T) xraystats.Manager {
+func newStatsManager(t *testing.T) *appstats.Instance {
 	t.Helper()
 	mgr, err := appstats.NewManager(context.Background(), &appstats.Config{})
 	if err != nil {
@@ -31,7 +29,7 @@ func newStatsManager(t *testing.T) xraystats.Manager {
 	return mgr
 }
 
-func mustRegisterCounter(t *testing.T, mgr xraystats.Manager, name string) xraystats.Counter {
+func mustRegisterCounter(t *testing.T, mgr *appstats.Instance, name string) appstats.Counter {
 	t.Helper()
 	counter, err := mgr.RegisterCounter(name)
 	if err != nil {
@@ -44,13 +42,11 @@ func counterName(userID int, direction string) string {
 	return fmt.Sprintf("user>>>%s>>>traffic>>>%s", userEmail(userID), direction)
 }
 
-func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatcher) (*Xray, xraystats.Manager) {
+func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatcher) (*Xray, *appstats.Instance) {
 	t.Helper()
 	mgr := newStatsManager(t)
-	inst := new(xrayCore.Instance)
-	if err := inst.AddFeature(mgr); err != nil {
-		t.Fatalf("Instance.AddFeature(stats) error = %v", err)
-	}
+	inst := xruntime.NewInstance(context.Background())
+	inst.Stats = mgr
 	x := New(config.KernelConfig{Type: "xray"})
 	x.instance = inst
 	x.limitDispatcher = ld
@@ -69,7 +65,7 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 	ld := newTestDispatcher()
 	email1 := userEmail(1)
 	email2 := userEmail(2)
-	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
+	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil)
 	ld.mu.Lock()
 	ld.activeIPs[email1] = map[string]int{"1.1.1.1": 1}
 	ld.mu.Unlock()
@@ -106,6 +102,7 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 		t.Fatal("expected unlimited-user IP to be reported")
 	}
 
+	traffic[1] = [2]int64{} // Callers must not mutate the next cumulative snapshot.
 	up1.Add(30)
 	down1.Add(40)
 	traffic, _, _, err = x.GetUserTraffic(context.Background())
@@ -117,6 +114,26 @@ func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
 	}
 	if got := traffic[2]; got != [2]int64{50, 80} {
 		t.Fatalf("traffic[2] after second poll = %v, want [50 80]", got)
+	}
+}
+
+func TestXrayTrafficWithoutNativeStats(t *testing.T) {
+	ld := newTestDispatcher()
+	ld.connCount.Store(1)
+	x := New(config.KernelConfig{})
+	x.instance = xruntime.NewInstance(t.Context())
+	x.instance.Stats = nil
+	x.limitDispatcher = ld
+	x.running.Store(true)
+	x.cumTraffic[1] = [2]int64{3, 7}
+	rows, _, count, err := x.GetUserTraffic(t.Context())
+	if err != nil || rows != nil || count != 1 {
+		t.Fatalf("missing native stats: traffic=%v, count=%d, err=%v", rows, count, err)
+	}
+	x.Stop()
+	rows, _, _, err = x.GetUserTraffic(t.Context())
+	if err != nil || rows[1] != [2]int64{3, 7} {
+		t.Fatalf("stopped snapshot: traffic=%v, err=%v", rows, err)
 	}
 }
 
@@ -143,7 +160,7 @@ func TestXrayUpdateDispatcherLimitsPropagatesDeviceMetadata(t *testing.T) {
 	}
 }
 
-func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
+func TestXraySetSpeedLimitFuncDefersLookupUntilDispatcherReady(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	called := false
 
@@ -153,7 +170,7 @@ func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
 	})
 
 	if called {
-		t.Fatal("patched xray path should not consult external speed-limit callbacks")
+		t.Fatal("speed lookup ran before a dispatcher and roster were available")
 	}
 
 	mu, err := toMemoryUser("vless", &model.NodeSpec{Protocol: "vless"}, model.UserSpec{ID: 1, UUID: "11111111-1111-1111-1111-111111111111", SpeedLimit: 8})
@@ -176,29 +193,21 @@ func TestXrayCapabilities(t *testing.T) {
 	}
 }
 
-func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
-	inst := new(xrayCore.Instance)
-	bm := featurebandwidth.New()
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
-	}
+func TestXrayUpdateBandwidthLimitsInstallsDispatcherQuota(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
-	x.instance = inst
+	x.limitDispatcher = newTestDispatcher()
+	bm := &x.limitDispatcher.bandwidth
 	x.updateBandwidthLimits([]model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}})
 	lim := bm.GetUserLimiter(userEmail(1))
-	if lim == nil {
-		t.Fatal("expected patched bandwidth feature to receive user limiter")
+	if lim == nil || lim.Limit() != 1_000_000 || lim.Burst() != 1_000_000 {
+		t.Fatal("8 Mbps should install a 1,000,000-byte/s dispatcher limit")
 	}
 }
 
 func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
-	inst := new(xrayCore.Instance)
-	bm := featurebandwidth.New()
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
-	}
 	x := New(config.KernelConfig{Type: "xray"})
-	x.instance = inst
+	x.limitDispatcher = newTestDispatcher()
+	bm := &x.limitDispatcher.bandwidth
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}}
 	shared := rate.NewLimiter(7, 7)
 	x.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
@@ -209,18 +218,14 @@ func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	})
 	lim := bm.GetUserLimiter(userEmail(1))
 	if lim != shared {
-		t.Fatal("expected patched bandwidth feature to consume shared limiter from callback")
+		t.Fatal("expected dispatcher quota table to consume shared limiter from callback")
 	}
 }
 
 func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
-	inst := new(xrayCore.Instance)
-	bm := featurebandwidth.New()
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
-	}
 	x := New(config.KernelConfig{Type: "xray"})
-	x.instance = inst
+	x.limitDispatcher = newTestDispatcher()
+	bm := &x.limitDispatcher.bandwidth
 	x.users = []model.UserSpec{{ID: 2, UUID: "uuid-2", SpeedLimit: 16}}
 	x.updateBandwidthLimits(nil)
 	if bm.GetUserLimiter(userEmail(2)) == nil {
@@ -231,13 +236,11 @@ func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	ld := newTestDispatcher()
-	inst := new(xrayCore.Instance)
-	bm := featurebandwidth.New()
-	if err := inst.AddFeature(bm); err != nil {
-		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
-	}
+	inst := xruntime.NewInstance(context.Background())
+
 	x.instance = inst
 	x.limitDispatcher = ld
+	bm := &ld.bandwidth
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 1, SpeedLimit: 8}}
 
 	added, removed, err := x.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 3, SpeedLimit: 16}})
@@ -257,7 +260,7 @@ func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 
 func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
-	x.instance = new(xrayCore.Instance)
+	x.instance = xruntime.NewInstance(context.Background())
 	ld := newTestDispatcher()
 	x.limitDispatcher = ld
 	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1"}}

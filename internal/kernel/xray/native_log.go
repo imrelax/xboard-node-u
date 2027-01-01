@@ -50,6 +50,11 @@ func (o nativeObserver) Observe(s log.Snapshot, l log.Severity, text string) {
 	o.ObserveNative(s, l, "", text)
 }
 func (o nativeObserver) ObserveNative(_ log.Snapshot, l log.Severity, module, text string) {
+	// The upstream TCP transport package was renamed to raw. Keep the
+	// existing structured event key, independent of the native text.
+	if module == "transport/internet/raw" {
+		module = "transport/internet/tcp"
+	}
 	level, native := severityNames(l)
 	o.Native(level, native, module, text)
 }
